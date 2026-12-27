@@ -1,0 +1,4 @@
+/// The docs page: one self-contained HTML document that reads the app's OpenAPI file.
+namespace artery
+
+pub fn docs_page(title: str, spec: str) -> str { "<!doctype html><title>${title}</title><p>${spec}" }

@@ -1,0 +1,199 @@
+/// The OpenAPI 3.1 document of an app, with parameters, bodies, replies, errors and security.
+namespace artery
+
+/// What an app says about itself, and what the kit adds around it.
+pub struct Info {
+    pub title: str,
+    pub version: str = "0.1.0",
+    pub contract: http.ApiContract,
+    pub schemas: Vec<Schema> = [],
+    pub description: str = "",
+    /// Where the docs page and document answer; empty turns one off.
+    pub docs: str = "/docs",
+    pub openapi: str = "/openapi.json",
+    pub auth: Auth = Auth.Open {},
+    pub cors: http.CorsConfig = http.CorsConfig {},
+    /// A folder served for any GET no route answers; empty for none.
+    pub files: str = "",
+    /// One JSON line per request on standard output.
+    pub log: bool = true,
+}
+
+priv fn text(value: str) -> std.json.Value { .Str { value: value.clone() } }
+
+priv fn obj1(key: str, move value: std.json.Value) -> std.json.Value {
+    let o = std.json.object()
+    o.push(key, value)
+    o.finish()
+}
+
+priv fn list(move items: Vec<std.json.Value>) -> std.json.Value { .List { items: items.items } }
+
+priv fn typed(kind: str) -> std.json.Value { obj1("type", text(kind)) }
+
+/// `Vec<Note>` split at its generic: (`Vec`, `Note`).
+priv fn generic(name: str) -> Option<(str, str)> {
+    let at = std.text.find(name, "<") ?? return .None
+    if !name.ends_with(">") { return .None }
+    .Some((name[0..at].clone(), name[at + 1..name.len() - 1].clone()))
+}
+
+/// The JSON Schema of a type the contract names, by `$ref` when it is one of `known`.
+pub fn schema_for(name: str, known: Vec<Schema>) -> std.json.Value {
+    if generic(name) is .Some((outer, inner)) {
+        let item = schema_for(inner, known)
+        return match outer {
+            "Vec" => {
+                let o = std.json.object()
+                o.push("type", text("array"))
+                o.push("items", item)
+                o.finish()
+            },
+            "Option" => obj1("anyOf", list([item, typed("null")])),
+            _ => item,
+        }
+    }
+    if known.any({ s => s.name == name }) { return obj1("$$ref", text("#/components/schemas/${name}")) }
+    match name {
+        "str" => typed("string"),
+        "bool" => typed("boolean"),
+        "f16" | "f32" | "f64" => typed("number"),
+        "u8" | "u16" | "u32" | "u64" => {
+            let o = std.json.object()
+            o.push("type", text("integer"))
+            o.push("minimum", std.json.Value.from_u64(0))
+            o.finish()
+        },
+        "i8" | "i16" | "i32" | "i64" => typed("integer"),
+        _ => std.json.object().finish(),
+    }
+}
+
+priv fn media(kind: str, move schema: std.json.Value) -> std.json.Value { obj1(kind, obj1("schema", schema)) }
+
+priv fn reply(description: str, move content: Option<std.json.Value>) -> std.json.Value {
+    let o = std.json.object()
+    o.push("description", text(description))
+    if move content is .Some(c) { o.push("content", c) }
+    o.finish()
+}
+
+/// The status a declared error answers, for the ones the standard library defines.
+priv fn error_status(name: str) -> str {
+    match name {
+        "NotFound" | "std.NotFound" => "404",
+        "Malformed" | "std.Malformed" | "Overflow" | "std.Overflow" => "400",
+        "IoError" | "std.sys.IoError" => "500",
+        _ => "default",
+    }
+}
+
+priv fn operation(ep: http.EndpointContract, info: Info, secured: bool) -> std.json.Value {
+    let o = std.json.object()
+    o.push("operationId", text(ep.operation))
+    o.push("summary", text(if ep.summary.len() > 0 { ep.summary } else { ep.operation }))
+    let params: Vec<std.json.Value> = []
+    let form = std.json.object()
+    let form_required: Vec<std.json.Value> = []
+    let has_form: bool = false
+    for p in ep.params {
+        let place: str = match p.location {
+            .Path => "path",
+            .Query => "query",
+            .Header => "header",
+            .Cookie => "cookie",
+            .Body => {
+                let body = std.json.object()
+                body.push("required", .Bool { value: p.required })
+                body.push("content", media("application/json", schema_for(p.type_name, info.schemas)))
+                o.push("requestBody", body.finish())
+                continue
+            },
+            .RawBody => {
+                o.push("requestBody", obj1("content", media("application/octet-stream", typed("string"))))
+                continue
+            },
+            .Form => {
+                has_form = true
+                form.push(p.wire_name, schema_for(p.type_name, info.schemas))
+                if p.required { form_required.push(text(p.wire_name)) }
+                continue
+            },
+        }
+        let row = std.json.object()
+        row.push("name", text(p.wire_name))
+        row.push("in", text(place))
+        row.push("required", .Bool { value: p.required })
+        row.push("schema", schema_for(p.type_name, info.schemas))
+        params.push(row.finish())
+    }
+    if params.len() > 0 { o.push("parameters", list(params)) }
+    if has_form {
+        let schema = std.json.object()
+        schema.push("type", text("object"))
+        schema.push("properties", form.finish())
+        if form_required.len() > 0 { schema.push("required", list(form_required)) }
+        o.push("requestBody", obj1("content", media("application/x-www-form-urlencoded", schema.finish())))
+    }
+    let replies = std.json.object()
+    let ok: Option<std.json.Value> = match ep.response_type {
+        "()" | "With<()>" | "Response" | "" => .None,
+        "str" | "With<str>" => .Some(media("text/plain", typed("string"))),
+        name => .Some(media("application/json", schema_for(name, info.schemas))),
+    }
+    replies.push("${ep.status}", reply("Successful response", ok))
+    let seen: Vec<str> = []
+    for e in ep.errors {
+        let status = error_status(e)
+        if seen.contains(status) { continue }
+        seen.push(status.clone())
+        replies.push(status, reply(e, .None))
+    }
+    if ep.params.any({ p => p.location == http.ParamIn.Body || p.location == http.ParamIn.Form }) {
+        replies.push("422", reply("Validation error", .Some(media("application/problem+json", obj1("$$ref", text("#/components/schemas/Problem"))))))
+    }
+    o.push("responses", replies.finish())
+    if secured && !ep.is_public { o.push("security", list([obj1("auth", list([]))])) }
+    o.finish()
+}
+
+/// `info` as an OpenAPI 3.1 document.
+pub fn openapi(info: Info) -> str {
+    let scheme = info.auth.scheme()
+    let secured = scheme is .Some(_)
+    let paths = std.json.object()
+    let done: Vec<str> = []
+    for ep in info.contract.endpoints {
+        if done.contains(ep.path) { continue }
+        done.push(ep.path.clone())
+        let item = std.json.object()
+        for other in info.contract.endpoints {
+            if other.path == ep.path {
+                item.push(std.text.ascii_lower_str(http.method_name(other.method)), operation(other, info, secured))
+            }
+        }
+        paths.push(ep.path, item.finish())
+    }
+    let schemas = std.json.object()
+    for s in info.schemas { schemas.push(s.name, s.value.clone()) }
+    let problem = std.json.object()
+    for key in ["type", "title", "detail"] { problem.push(key, typed("string")) }
+    problem.push("status", typed("integer"))
+    let problem_schema = std.json.object()
+    problem_schema.push("type", text("object"))
+    problem_schema.push("properties", problem.finish())
+    schemas.push("Problem", problem_schema.finish())
+    let parts = std.json.object()
+    parts.push("schemas", schemas.finish())
+    if scheme is .Some(s) { parts.push("securitySchemes", obj1("auth", s.clone())) }
+    let about = std.json.object()
+    about.push("title", text(info.title))
+    about.push("version", text(info.version))
+    if info.description.len() > 0 { about.push("description", text(info.description)) }
+    let doc = std.json.object()
+    doc.push("openapi", text("3.1.0"))
+    doc.push("info", about.finish())
+    doc.push("paths", paths.finish())
+    doc.push("components", parts.finish())
+    std.json.encode(doc.finish())
+}

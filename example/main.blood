@@ -1,0 +1,64 @@
+namespace example
+
+pub type Limit = u64 where self > 0 && self <= 500
+
+@derive(std.Json, std.JsonSchema)
+pub struct Note { pub id: u64, pub text: str }
+
+@derive(std.Json, std.JsonSchema)
+pub struct Search { 
+    /// Words to look for
+    pub text: str, pub limit: Limit = Limit(50) }
+
+@derive(artery.Param)
+@artery.Param(min: 1, max: 100)
+pub struct Page { pub value: u64 }
+
+pub service Store {
+    fn load(id: u64) -> Option<Note>
+}
+pub layer Store.Live: Store {
+    fn load(id: u64) -> Option<Note> { if id == 1 { .Some(Note { id, text: "milk" }) } else { .None } }
+}
+
+@derive(http.Api, artery.Docs)
+pub service Notes {
+    @http.get(path: "/notes/{id}")
+    fn get(id: u64) -> Note fails { std.NotFound }
+
+    @http.post(path: "/notes/search")
+    @http.body(search)
+    fn search(search: Search) -> Vec<Note>
+
+    /// List notes
+    @http.get(path: "/notes")
+    @http.query_params(page, q)
+    fn list(page: Option<Page>, q: Option<str>) -> Vec<Note>
+}
+pub layer Notes.Live: Notes needs { Store } {
+    fn get(id: u64) -> Note fails { std.NotFound } { Store.load(id) ?? fail std.NotFound {} }
+    fn search(search: Search) -> Vec<Note> { [Note { id: search.limit, text: search.text.clone() }] }
+    fn list(page: Option<Page>, q: Option<str>) -> Vec<Note> {
+        [Note { id: if page is .Some(p) { p.value } else { 1 }, text: (q ?? "all").clone() }]
+    }
+}
+
+fn info() -> artery.Info { artery.Info { title: "Notes", contract: Notes.Http.contract(), schemas: Notes.schemas() } }
+
+pub fn main() fails { std.sys.IoError, http.RouteConflict } {
+    let api = info()
+    provide { std.sys.Host, Store.Live, Notes.Live, Notes.Http.App, artery.App(api) } { artery.serve(8080)? }
+}
+
+test "routes, refusals and the document" {
+    let api = info()
+    provide { std.sys.Clock.Test, std.sys.Stdio.Capture, std.sys.Fs.Empty, Store.Live, Notes.Live, Notes.Http.App, artery.App(api) } {
+        assert http.call(.Get, "/notes/1").status == 200
+        assert http.call(.Get, "/notes/2").status == 404
+        assert http.call(.Post, "/notes/search", "Content-Type: application/json\r\n", "{\"text\":\"a\",\"limit\":0}").status == 422
+        assert http.call(.Get, "/docs").status == 200
+        assert http.call(.Get, "/notes?page=7&q=milk").status == 200
+        assert http.call(.Get, "/notes?page=101").status == 400
+        let _ = dbg(std.text.show(http.call(.Get, "/openapi.json").body))
+    }
+}

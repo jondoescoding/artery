@@ -1,0 +1,172 @@
+/// `@derive(artery.Docs)`: the JSON Schema of every type a service takes or returns.
+namespace artery
+
+/// One named schema under `components.schemas`.
+pub struct Schema {
+    pub name: str,
+    pub value: std.json.Value,
+}
+
+/// `@derive(http.Api, artery.Docs)` on a service writes `{T}.schemas()`, which the OpenAPI
+/// document and the docs page read.
+@deriver(derive_docs, outputs: ["fn {T}.schemas"], uses: [Schema, push_schema, push_field, new_schemas, std.Vec])
+pub trait Docs {}
+
+pub fn new_schemas() -> Vec<Schema> { [] }
+
+/// Adds `T`'s schema as `name`, once.
+pub fn push_schema<T: std.JsonSchema>(mut out: Vec<Schema>, name: str) {
+    if out.any({ s => s.name == name }) { return }
+    out.push(Schema { name: name.clone(), value: T.json_schema() })
+}
+
+/// Adds to field `field` of schema `name` what the type says and JSON Schema's deriver leaves out:
+/// the limits of a refined type, the default and the doc comment.
+pub fn push_field(mut out: Vec<Schema>, name: str, field: str, rule: str, value: str, doc: str) {
+    for i in 0..out.len() {
+        if out[i].name != name { continue }
+        out[i].value = with_field(out[i].value, field, notes(rule, value, doc))
+    }
+}
+
+/// `schema` with `extra` keys added to its property `field`.
+priv fn with_field(schema: std.json.Value, field: str, extra: Vec<(str, std.json.Value)>) -> std.json.Value {
+    let props = schema.get("properties") ?? return schema.clone()
+    let prop = props.get(field) ?? return schema.clone()
+    for (k, v) in extra { prop = put(prop, k, v.clone()) }
+    put(schema, "properties", put(props, field, prop))
+}
+
+/// `o` with `key` set to `value`, in place when it is there.
+priv fn put(o: std.json.Value, key: str, value: std.json.Value) -> std.json.Value {
+    let std.json.Value.Object { keys, values } = o else { return o.clone() }
+    let out = std.json.object()
+    let found: bool = false
+    for i in 0..keys.len() {
+        if keys.get(i) == key { found = true }
+        out.push(keys.get(i), if keys.get(i) == key { value.clone() } else { values.get(i).clone() })
+    }
+    if !found { out.push(key, value.clone()) }
+    out.finish()
+}
+
+/// The JSON Schema keywords for a refinement rule such as `self > 0 && self.len() <= 80`. A part
+/// it cannot say in JSON Schema goes into the description, so no limit is hidden.
+priv fn notes(rule: str, value: str, doc: str) -> Vec<(str, std.json.Value)> {
+    let out: Vec<(str, std.json.Value)> = []
+    let rest: Vec<str> = []
+    for part in std.text.split(rule, "&&") {
+        let words = std.text.split_whitespace(part)
+        if words.len() == 0 { continue }
+        let limit: Option<i64> = if words.len() == 3 { try { .Some(std.num.parse_i64(words[2])?) } catch { _ => .None } } else { .None }
+        let on_len: bool = words[0] == "self.len" || words[0] == "self.len()"
+        let key: str = match words.get_view(1) {
+            .Some(op) if words[0] == "self" => match op {
+                ">" => "exclusiveMinimum", ">=" => "minimum", "<" => "exclusiveMaximum", "<=" => "maximum", _ => "",
+            },
+            .Some(op) if on_len => match op { ">" | ">=" => "minLength", "<" | "<=" => "maxLength", _ => "" },
+            _ => "",
+        }
+        if limit is .Some(n) && key.len() > 0 {
+            let exact: i64 = if on_len && words[1] == ">" { n + 1 } else if on_len && words[1] == "<" { n - 1 } else { n }
+            out.push((key, std.json.Value.from_i64(exact)))
+        } else {
+            rest.push(std.text.trim(part))
+        }
+    }
+    if value.len() > 0 { out.push(("default", std.json.Value.parse(value) ?? .Null)) }
+    let about: Vec<str> = []
+    if doc.len() > 0 { about.push(doc.clone()) }
+    if rest.len() > 0 { about.push("Rule: ${std.text.join(rest, " && ")}") }
+    if about.len() > 0 { out.push(("description", .Str { value: std.text.join(about, ". ") })) }
+    out
+}
+
+/// A literal default as JSON; empty when there is none to show.
+priv fn default_json(d: std.meta.Default) -> str {
+    let std.meta.Default.Literal { value } = d else { return "" }
+    match value {
+        .Str { value } => std.json.encode(value),
+        .Int { high, low } => if high == 0 { "$low" } else { "" },
+        .U64 { value } => "$value",
+        .I64 { value } => "$value",
+        .U32 { value } => "$value",
+        .I32 { value } => "$value",
+        .Bool { value } => "$value",
+        _ => "",
+    }
+}
+
+priv struct Named { ty: std.meta.Ty, name: str }
+
+/// Collects the structs and enums `ty` names, looking through generics (`Vec<Note>` gives `Note`).
+priv fn collect(s: std.meta.Schema, ty: std.meta.Ty, mut out: Vec<Named>) {
+    if ty.id >= s.types.len() { return }
+    match s.types[ty.id] {
+        .View { elem } => collect(s, elem, mut out),
+        .Named { def, args } => {
+            let info = std.meta.def_info(s, def)
+            let inner: Vec<std.meta.Ty> = if info.type_args.len() > 0 { info.type_args.clone() } else { args.clone() }
+            if inner.len() > 0 {
+                for a in inner { collect(s, a, mut out) }
+                return
+            }
+            if info.path == "http.Response" || info.path == "http.Request" { return }
+            let named: bool = match info.shape {
+                .Struct { .. } | .Enum { .. } => true,
+                _ => false,
+            }
+            if named && !out.any({ n => n.name == info.name }) { out.push(Named { ty, name: info.name.clone() }) }
+        },
+        _ => (),
+    }
+}
+
+@budget(max_steps: 2000000)
+pub fn derive_docs(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try { plan_docs(s)? } catch {
+        std.meta.Refused { field, reason } => std.meta.DerivePlan.Refuse { field, reason },
+    }
+}
+
+priv fn plan_docs(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let info = std.meta.def_info(s, s.target)
+    let std.meta.DefShape.Service { ops, .. } = info.shape else {
+        fail std.meta.Refused { field: "", reason: "`artery.Docs` is for a service with `@derive(http.Api)`" }
+    }
+    let types: Vec<Named> = []
+    for op in ops {
+        for p in op.sig.params { collect(s, p.ty, mut types) }
+        collect(s, op.sig.return_type, mut types)
+    }
+    let b = std.meta.builder(s)
+    let schema_ty = std.meta.named_ty(mut b, std.meta.declared_use(s, "artery.Schema")?)
+    let out_ty = std.meta.push_ty(mut b, std.meta.TyNode.Named { def: std.meta.declared_use(s, "std.Vec")?, args: [schema_ty] })
+    let make = std.meta.declared_use(s, "artery.new_schemas")?
+    let push = std.meta.declared_use(s, "artery.push_schema")?
+    let field_of = std.meta.declared_use(s, "artery.push_field")?
+    let steps: Vec<std.meta.Step> = [std.meta.Step.Let { name: "out", ty: out_ty, value: quote { $make() } }]
+    for t in types {
+        let out = std.meta.local(mut b, "out")
+        let ty = t.ty
+        let name = t.name.clone()
+        steps.push(std.meta.Step.Do { expr: quote { $push::<$(ty)>(mut $out, $name) } })
+        let std.meta.TyNode.Named { def, .. } = s.types[ty.id] else { continue }
+        let std.meta.DefShape.Struct { fields, .. } = std.meta.def_info(s, def).shape else { continue }
+        for f in fields {
+            let field = f.name.clone()
+            let rule: str = if f.refined is .Some(r) { r.rule.clone() } else { "" }
+            let value = default_json(f.default)
+            let doc = f.doc.clone()
+            if rule.len() + value.len() + doc.len() == 0 { continue }
+            let to = std.meta.local(mut b, "out")
+            steps.push(std.meta.Step.Do { expr: quote { $field_of(mut $to, $name, $field, $rule, $value, $doc) } })
+        }
+    }
+    let tail = std.meta.local(mut b, "out")
+    let body = std.meta.seq(mut b, steps, tail)
+    std.meta.DerivePlan.Items {
+        types: b.types.clone(), pats: b.pats.clone(), exprs: b.exprs.clone(),
+        items: [std.meta.Item.Fn { name: "${info.name}.schemas", params: [], return_type: out_ty, needs: [], overflow: .Default, body }],
+    }
+}

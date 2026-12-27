@@ -1,0 +1,5 @@
+.blood/
+scratch/
+*.db
+/out/
+build/

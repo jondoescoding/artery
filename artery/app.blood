@@ -1,0 +1,117 @@
+/// The layer that turns an `http.App` into a served API: docs, auth, CORS, files and logs.
+namespace artery
+
+/// Who may call a route that is not `public: true`. For any other rule, write a layer that wraps
+/// `http.App` and answers before it.
+pub enum Auth {
+    Open,
+    /// `Authorization: Bearer <token>`. An empty token refuses every call.
+    Bearer { token: str },
+    /// A header that holds a shared key. An empty key refuses every call.
+    ApiKey { header: str, key: str },
+}
+
+/// `.None` to let `req` in, or the reply that refuses it.
+pub fn Auth.refuse(auth: Auth, req: http.Request) -> Option<http.Response> {
+    match auth {
+        .Open => .None,
+        .Bearer { token } => {
+            if token.len() > 0 && req.bearer() is .Some(t) && std.crypto.ct_eq(t, token) { return .None }
+            .Some(http.Response.status_problem(401).with_header("WWW-Authenticate", "Bearer"))
+        },
+        .ApiKey { header, key } => {
+            if key.len() > 0 && req.header(header) is .Some(k) && std.crypto.ct_eq(k, key) { return .None }
+            .Some(http.Response.status_problem(401))
+        },
+    }
+}
+
+/// The OpenAPI security scheme, when there is one.
+pub fn Auth.scheme(auth: Auth) -> Option<std.json.Value> {
+    let o = std.json.object()
+    match auth {
+        .Open => return .None,
+        .Bearer { .. } => {
+            o.push("type", text("http"))
+            o.push("scheme", text("bearer"))
+        },
+        .ApiKey { header, .. } => {
+            o.push("type", text("apiKey"))
+            o.push("in", text("header"))
+            o.push("name", text(header))
+        },
+    }
+    .Some(o.finish())
+}
+
+priv const DOCS_ID: u32 = 4_000_000_000
+priv const SPEC_ID: u32 = 4_000_000_001
+
+/// What never changes while the app runs, written once at start.
+priv struct Ready { spec: str, page: str, open: Vec<str> }
+
+priv fn prepare(info: Info) -> Ready {
+    Ready {
+        spec: artery.openapi(info),
+        page: artery.docs_page(info.title, info.openapi),
+        open: ["${http.method_name(ep.method)} ${ep.path}" for ep in info.contract.endpoints if ep.is_public],
+    }
+}
+
+/// Wraps the app inside it. Order of work: CORS preflight, docs, auth, the route, files, CORS, log.
+pub layer artery.App(info: Info): http.App needs { http.App, std.sys.Clock, std.sys.Stdio, std.sys.Fs } {
+    let ready: Ready = prepare(info)
+
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        http.App.routes(mut b)?
+        if info.docs.len() > 0 { b.add(.Get, info.docs, DOCS_ID)? }
+        if info.openapi.len() > 0 { b.add(.Get, info.openapi, SPEC_ID)? }
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let began: u64 = if info.log { std.sys.Clock.now() } else { 0 }
+        let res: http.Response = if req.cors_preflight(info.cors) is .Some(answer) {
+            answer
+        } else if req.route_id == DOCS_ID {
+            http.Response.text(200, ready.page.clone()).with_content_type("text/html; charset=utf-8")
+        } else if req.route_id == SPEC_ID {
+            http.Response.text(200, ready.spec.clone()).with_content_type("application/json")
+        } else if refused(req, info.auth, ready.open) is .Some(answer) {
+            answer
+        } else if req.match_status == 404 && info.files.len() > 0 {
+            let path = std.text.from_utf8_lossy(req.path())
+            http.serve_file(std.path.OsPath.from_str(info.files), path, req)
+        } else {
+            http.App.handle(mut req)
+        }
+        if info.cors.allow_origins.len() > 0 { req.apply_cors(mut res, info.cors) }
+        if info.log { log_line(req, res.status, std.sys.Clock.now() - began) }
+        res
+    }
+}
+
+/// The auth reply for a matched route, unless the route is public.
+priv fn refused(req: http.Request, auth: Auth, open: Vec<str>) -> Option<http.Response> {
+    if req.match_status != 200 { return .None }
+    if open.len() > 0 && req.route_pattern() is .Some(p) {
+        if open.contains("${http.method_name(req.method())} ${p}") { return .None }
+    }
+    auth.refuse(req)
+}
+
+/// Writes the request's one wide event. The path is the pattern, so ids and tokens stay out.
+priv fn log_line(req: http.Request, status: u16, took_ns: u64) needs { std.sys.Stdio } {
+    let route: str = if req.route_pattern() is .Some(p) { p.to_owned() } else { "" }
+    let level: str = if status >= 500 { "error" } else { "info" }
+    std.sys.Stdio.write_out("{\"level\":\"$level\",\"event\":\"request\",\"method\":\"${http.method_name(req.method())}\",\"route\":${std.json.encode(route)},\"status\":$status,\"duration_us\":${took_ns / 1000}}\n") ?? ()
+}
+
+/// Serves the provided app on every interface until SIGINT or SIGTERM, then lets open requests end.
+pub fn serve(port: u16, options: http.ServeOptions = http.ServeOptions { addr: http.ANY_ADDR })
+    needs { http.App, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals } fails { std.sys.IoError, http.RouteConflict } {
+    let listener = http.listen_reuseport_on(options.addr, port)?
+    defer { std.sys.Net.close(move listener) ?? () }
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer signals.close() ?? ()
+    http.serve_on_signals(listener, signals, options, { _ => .Continue })?
+}

@@ -1,0 +1,119 @@
+/// `@derive(artery.Param)`: a path, query, header or cookie value with limits.
+///
+/// ```blood
+/// @derive(artery.Param)
+/// @artery.Param(min: 1, max: 500)
+/// pub struct Limit { pub value: u64 = 50 }
+/// ```
+///
+/// A value outside the limits answers 400 with the reason, and the docs show the limits. On a
+/// `str`, `min` and `max` count bytes.
+namespace artery
+
+pub struct Param.Attrs {
+    pub min: i64 = 0,
+    pub max: i64 = 9_223_372_036_854_775_807,
+}
+
+@deriver(
+    derive_param,
+    attrs: Param.Attrs,
+    outputs: ["impl http.ParamValue for {T}", "impl std.JsonSchema for {T}"],
+    uses: [
+        http.ParamValue, std.JsonSchema, read_u64, read_i64, read_str, write_u64, write_i64, write_str,
+        number_schema, string_schema,
+    ],
+)
+pub trait Param {}
+
+pub fn read_u64(raw: str, min: i64, max: i64) -> u64 fails { http.ParamError } {
+    let n: u64 = http.ParamValue.from_param(raw)?
+    if n > std.i64.MAX.to_u64() || n.to_i64() < min || n.to_i64() > max { fail outside(raw, min, max) }
+    n
+}
+
+pub fn read_i64(raw: str, min: i64, max: i64) -> i64 fails { http.ParamError } {
+    let n: i64 = http.ParamValue.from_param(raw)?
+    if n < min || n > max { fail outside(raw, min, max) }
+    n
+}
+
+pub fn read_str(raw: str, min: i64, max: i64) -> str fails { http.ParamError } {
+    let n = raw.len().to_i64()
+    if n < min || n > max { fail outside(raw, min, max) }
+    raw.clone()
+}
+
+priv fn outside(raw: str, min: i64, max: i64) -> http.ParamError {
+    http.ParamError.InvalidValue { text: raw.clone(), expected: "between $min and $max" }
+}
+
+pub fn write_u64(n: u64, mut out: str) { std.text.push_u64(mut out, n) }
+pub fn write_i64(n: i64, mut out: str) { out.push("$n") }
+pub fn write_str(s: str, mut out: str) { out.push(s) }
+
+pub fn number_schema(min: i64, max: i64) -> std.json.Value { limits("integer", "minimum", min, "maximum", max) }
+pub fn string_schema(min: i64, max: i64) -> std.json.Value { limits("string", "minLength", min, "maxLength", max) }
+
+priv fn limits(kind: str, low: str, min: i64, high: str, max: i64) -> std.json.Value {
+    let o = std.json.object()
+    o.push("type", text(kind))
+    o.push(low, std.json.Value.from_i64(min))
+    if max < std.i64.MAX { o.push(high, std.json.Value.from_i64(max)) }
+    o.finish()
+}
+
+@budget(max_steps: 400000)
+pub fn derive_param(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try { plan_param(s)? } catch {
+        std.meta.Refused { field, reason } => std.meta.DerivePlan.Refuse { field, reason },
+    }
+}
+
+priv fn plan_param(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let std.meta.DefShape.Struct { fields, .. } = std.meta.def_info(s, s.target).shape else {
+        fail std.meta.Refused { field: "", reason: "`artery.Param` is for a struct with one field, `value`" }
+    }
+    if fields.len() != 1 || fields[0].name != "value" {
+        fail std.meta.Refused { field: "", reason: "`artery.Param` is for a struct with one field, `value`" }
+    }
+    let (read, write, schema): (str, str, str) = match s.types[fields[0].ty.id] {
+        .Scalar { kind: .U64 } => ("read_u64", "write_u64", "number_schema"),
+        .Scalar { kind: .I64 } => ("read_i64", "write_i64", "number_schema"),
+        .Str => ("read_str", "write_str", "string_schema"),
+        _ => fail std.meta.Refused { field: "value", reason: "`artery.Param` reads `u64`, `i64` or `str`" },
+    }
+    let attrs = std.meta.def_attrs(s, s.target)
+    let min: i64 = std.meta.attr_int(attrs, "min", 0)?
+    let max: i64 = std.meta.attr_int(attrs, "max", std.i64.MAX)?
+    if min > max { fail std.meta.Refused { field: "", reason: "`min` is above `max`" } }
+    let read_fn = std.meta.declared_use(s, "artery.$read")?
+    let write_fn = std.meta.declared_use(s, "artery.$write")?
+    let schema_fn = std.meta.declared_use(s, "artery.$schema")?
+    let b = std.meta.builder(s)
+    let me = s.target
+    let self_ty = std.meta.named_ty(mut b, me)
+    let first = std.meta.param(mut b, 0)
+    let second = std.meta.param(mut b, 1)
+    let low = std.meta.push_expr(mut b, std.meta.ExprNode.Lit { lit: .I64 { value: min } })
+    let high = std.meta.push_expr(mut b, std.meta.ExprNode.Lit { lit: .I64 { value: max } })
+    let from_body = quote { $me { value: $read_fn($first, $low, $high)? } }
+    let write_body = quote { $write_fn($first.value, mut $second) }
+    let schema_body = quote { $schema_fn($low, $high) }
+    std.meta.DerivePlan.Items {
+        types: b.types.clone(), pats: b.pats.clone(), exprs: b.exprs.clone(),
+        items: [
+            std.meta.Item.Impl {
+                trait_def: std.meta.declared_use(s, "http.ParamValue")?, self_type: self_ty,
+                fns: [
+                    std.meta.ImplFn { name: "from_param", overflow: .Default, body: from_body },
+                    std.meta.ImplFn { name: "write_param", overflow: .Default, body: write_body },
+                ],
+            },
+            std.meta.Item.Impl {
+                trait_def: std.meta.declared_use(s, "std.JsonSchema")?, self_type: self_ty,
+                fns: [std.meta.ImplFn { name: "json_schema", overflow: .Default, body: schema_body }],
+            },
+        ],
+    }
+}

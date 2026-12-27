@@ -1,4 +1,206 @@
-/// The docs page: one self-contained HTML document that reads the app's OpenAPI file.
+/// The docs page: one self-contained HTML document that reads the app's OpenAPI file, shows one
+/// operation at a time and sends real requests. No script, font or style comes from another host.
 namespace artery
 
-pub fn docs_page(title: str, spec: str) -> str { "<!doctype html><title>${title}</title><p>${spec}" }
+/// The page for an app named `title` whose OpenAPI document answers at `spec`.
+pub fn docs_page(title: str, spec: str) -> str {
+    std.text.replace(std.text.replace(PAGE, "__TITLE__", escape(title)), "__SPEC__", spec)
+}
+
+priv fn escape(s: str) -> str {
+    std.text.replace(std.text.replace(std.text.replace(s, "&", "&amp;"), "<", "&lt;"), "'", "&#39;")
+}
+
+priv const PAGE: str = r#"<!doctype html>
+<html lang='en'>
+<head>
+<meta charset='utf-8'>
+<meta name='viewport' content='width=device-width, initial-scale=1, viewport-fit=cover'>
+<meta name='color-scheme' content='light dark'>
+<title>__TITLE__</title>
+<style>
+:root { --bg: #fbfbfa; --panel: #ffffff; --line: #dededb; --ink: #16160f; --dim: #64645c; --mark: #ffd60a; --ok: #14733b; --bad: #b3261e; --code: #f3f3f0;
+  --sans: Inter, ui-sans-serif, system-ui, sans-serif; --mono: ui-monospace, 'SF Mono', 'JetBrains Mono', Menlo, monospace }
+@media (prefers-color-scheme: dark) { :root { --bg: #0d0d0d; --panel: #151515; --line: #2c2c2a; --ink: #f1f1ec; --dim: #a0a097; --ok: #6fd694; --bad: #ff8a80; --code: #1c1c1b } }
+* { box-sizing: border-box; border-radius: 0 }
+html, body { margin: 0; height: 100% }
+body { background: var(--bg); color: var(--ink); font: 15px/1.5 var(--sans); display: grid; grid-template-columns: 300px minmax(0, 1fr); height: 100dvh; overflow: hidden }
+button, input, textarea, select { font: inherit; color: inherit }
+:focus-visible { outline: 2px solid var(--mark); outline-offset: 1px; box-shadow: 0 0 0 1px var(--ink) }
+nav { border-right: 1px solid var(--line); display: flex; flex-direction: column; min-height: 0 }
+header { padding: 20px 16px 12px }
+h1 { font-size: 17px; margin: 0; font-weight: 650; overflow-wrap: anywhere }
+h1 span { color: var(--dim); font-weight: 400; margin-left: 6px; font-size: 13px }
+input, textarea, select { width: 100%; background: var(--panel); border: 1px solid var(--line); padding: 9px 10px; min-height: 40px }
+textarea { font: 13px/1.6 var(--mono); min-height: 150px; resize: vertical; display: block }
+#find { margin-top: 12px }
+#ops { overflow: auto; flex: 1; padding: 0 0 24px }
+#ops h2 { font-size: 13px; font-weight: 600; color: var(--dim); margin: 14px 16px 4px }
+#ops a { display: grid; grid-template-columns: 54px minmax(0, 1fr); align-items: baseline; padding: 8px 16px; color: inherit; text-decoration: none; font: 13px/1.45 var(--mono); border-left: 3px solid transparent }
+#ops a span { overflow-wrap: anywhere }
+#ops a b { font-weight: 600; color: var(--dim); font-size: 12px }
+#ops a[aria-current] { background: var(--panel); border-left-color: var(--mark) }
+@media (hover: hover) { #ops a:hover { background: var(--panel) } #send:hover { filter: brightness(1.06) } }
+main { overflow: auto; display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); align-content: start; min-height: 0 }
+section { padding: 28px 32px; min-width: 0 }
+#live { border-left: 1px solid var(--line); background: var(--panel); min-height: 100dvh }
+h3 { font-size: 24px; line-height: 1.25; letter-spacing: -.01em; margin: 0 0 10px; font-weight: 650; overflow-wrap: anywhere }
+h4 { font-size: 14px; margin: 28px 0 8px; font-weight: 650 }
+.path { font: 14px/1.5 var(--mono); overflow-wrap: anywhere }
+.path b { font-weight: 650; background: var(--mark); color: #16160f; padding: 1px 7px; margin-right: 8px }
+.about { margin: 12px 0 0; max-width: 62ch }
+.row { border-top: 1px solid var(--line); padding: 10px 0; display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.2fr); gap: 4px 16px }
+.row code { font: 13px/1.5 var(--mono); overflow-wrap: anywhere }
+.row small { color: var(--dim); font-size: 13px }
+.row p { grid-column: 1 / -1; margin: 0; font-size: 14px }
+.need::after { content: ' required'; color: var(--dim); font-size: 12px }
+label { display: block; margin: 0 0 12px }
+label span { display: block; font: 13px/1.8 var(--mono) }
+#send { background: var(--mark); color: #16160f; border: 0; font-weight: 650; padding: 0 22px; min-height: 44px; cursor: pointer; touch-action: manipulation }
+#send[disabled] { opacity: .6 }
+pre { font: 13px/1.6 var(--mono); background: var(--code); border: 1px solid var(--line); padding: 14px; margin: 0; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere }
+.bar { display: flex; justify-content: space-between; align-items: baseline; margin: 24px 0 8px; min-height: 22px; font-size: 14px; font-variant-numeric: tabular-nums }
+.ok { color: var(--ok); font-weight: 650 } .bad { color: var(--bad); font-weight: 650 }
+#copy { background: none; border: 0; text-decoration: underline; text-underline-offset: 3px; cursor: pointer; padding: 4px 0 }
+@media (max-width: 1100px) { main { grid-template-columns: minmax(0, 1fr) } #live { border-left: 0; border-top: 1px solid var(--line); min-height: 0 } }
+@media (max-width: 760px) {
+  body { display: block; height: auto; overflow: visible } input, textarea, select { font-size: 16px }
+  nav { border-right: 0; border-bottom: 1px solid var(--line) } #ops { max-height: 38dvh } main { overflow: visible } section { padding: 22px 16px }
+}
+</style>
+</head>
+<body>
+<nav><header><h1 id='title'>__TITLE__</h1><input id='find' type='search' aria-label='Find a route' placeholder='Find a route'></header><div id='ops'></div></nav>
+<main><section id='read'></section><section id='live'></section></main>
+<script>
+const $ = (id) => document.getElementById(id)
+const el = (tag, props = {}, ...kids) => { const n = Object.assign(document.createElement(tag), props); n.append(...kids.filter((k) => k != null)); return n }
+const VERBS = ['get', 'post', 'put', 'patch', 'delete', 'head', 'options']
+let doc, ops = [], now
+const auth = { get value() { return sessionStorage.getItem('auth') || '' }, set value(v) { sessionStorage.setItem('auth', v) } }
+
+const follow = (s) => s && s.$ref ? doc.components.schemas[s.$ref.split('/').pop()] || {} : s || {}
+const known = (s) => (s && s.$ref ? s.$ref.split('/').pop() : '')
+function kind(s) {
+  if (!s) return ''
+  if (s.anyOf) return s.anyOf.map(kind).filter((k) => k !== 'null').join(' or ')
+  if (s.type === 'array') return kind(s.items) + '[]'
+  const t = follow(s)
+  if (known(s) && t.properties) return known(s)
+  if (t.enum) return t.enum.map((e) => JSON.stringify(e)).join(' | ')
+  return [].concat(t.type || 'any').filter((k) => k !== 'null').join(' or ')
+}
+function limits(s) {
+  const t = follow((s.anyOf || [s]).find((x) => x.type !== 'null') || s), out = []
+  const low = t.exclusiveMinimum != null ? 'above ' + t.exclusiveMinimum : t.minimum != null ? 'from ' + t.minimum : ''
+  const high = t.exclusiveMaximum != null ? 'below ' + t.exclusiveMaximum : t.maximum != null ? 'to ' + t.maximum : ''
+  if (low || high) out.push((low + ' ' + high).trim())
+  if (t.minLength) out.push('at least ' + t.minLength + ' characters')
+  if (t.maxLength != null) out.push('at most ' + t.maxLength + ' characters')
+  if (t.default !== undefined) out.push('default ' + JSON.stringify(t.default))
+  return out.join(', ')
+}
+function sample(s, deep = 0) {
+  s = follow((s && s.anyOf || [s])[0])
+  if (s.default !== undefined) return s.default
+  if (s.enum) return s.enum[0]
+  if (s.oneOf) return sample(s.oneOf[0], deep + 1)
+  const t = [].concat(s.type || 'object')[0]
+  if (t === 'object') return deep > 4 ? {} : Object.fromEntries(Object.entries(s.properties || {}).map(([k, v]) => [k, sample(v, deep + 1)]))
+  if (t === 'array') return deep > 4 ? [] : [sample(s.items, deep + 1)]
+  if (t === 'string') return 'text'
+  if (t === 'boolean') return false
+  return s.minimum != null || s.exclusiveMinimum != null ? Math.max(1, s.minimum || 0, (s.exclusiveMinimum || 0) + 1) : 1
+}
+const row = (name, s, need, about) => el('div', { className: 'row' }, el('code', { className: need ? 'need' : '', textContent: name }),
+  el('small', { textContent: [kind(s), limits(s)].filter(Boolean).join(', ') }), about ? el('p', { textContent: about }) : null)
+const fields = (s) => { const t = follow(s.type === 'array' ? s.items : s); return Object.entries(t.properties || {}).map(([k, v]) => row(k, v, (t.required || []).includes(k), v.description)) }
+
+function list() {
+  const q = $('find').value.trim().toLowerCase(), box = $('ops'), groups = new Map()
+  for (const o of ops) if (!q || (o.verb + ' ' + o.path + ' ' + o.op.summary).toLowerCase().includes(q)) {
+    const g = o.path.split('/').filter((p) => p && p !== 'api' && p[0] !== '{')[0] || '/'
+    groups.has(g) ? groups.get(g).push(o) : groups.set(g, [o])
+  }
+  box.replaceChildren(...[...groups].flatMap(([g, items]) => [el('h2', { textContent: g }), ...items.map((o) => {
+    const a = el('a', { href: '#' + o.id }, el('b', { textContent: o.verb.toUpperCase() }), el('span', { textContent: o.path }))
+    if (o === now) a.setAttribute('aria-current', 'page')
+    return a
+  })]))
+  if (!groups.size) box.append(el('h2', { textContent: 'No routes' }))
+}
+
+function show(o) {
+  now = o; list()
+  const { op } = o, params = op.parameters || [], body = op.requestBody && Object.entries(op.requestBody.content)[0]
+  $('read').replaceChildren(el('h3', { textContent: op.summary || op.operationId }), el('div', { className: 'path' }, el('b', { textContent: o.verb.toUpperCase() }), o.path),
+    op.description ? el('p', { className: 'about', textContent: op.description }) : null || '',
+    ...(params.length ? [el('h4', { textContent: 'Parameters' }), ...params.map((p) => row(p.name, p.schema, p.required, p.description || follow(p.schema).description))] : []),
+    ...(body ? [el('h4', { textContent: 'Body' }), el('small', { textContent: body[0] }), ...fields(body[1].schema)] : []),
+    ...Object.entries(op.responses).flatMap(([code, r]) => { const c = r.content && Object.values(r.content)[0]
+      return [el('h4', { textContent: code + ' ' + (r.description === 'Successful response' ? c ? kind(c.schema) : 'OK' : r.description) }), ...(c ? fields(c.schema) : [])] }))
+
+  const inputs = params.map((p) => [p, el('input', { autocomplete: 'off', value: p.required ? sample(p.schema) : '' })])
+  const isForm = body && !/json|octet/.test(body[0])
+  const parts = isForm ? Object.entries(follow(body[1].schema).properties || {}).map(([k, s]) => [k, el('input', s.format === 'binary' || s.contentMediaType ? { type: 'file' } : { autocomplete: 'off' })]) : []
+  const area = body && !isForm ? el('textarea', { spellcheck: false, value: JSON.stringify(sample(body[1].schema), null, 2) }) : null
+  const guard = op.security && doc.components.securitySchemes && doc.components.securitySchemes.auth
+  const key = guard ? el('input', { type: 'password', autocomplete: 'off', value: auth.value, oninput() { auth.value = key.value; curl() } }) : null
+  const send = el('button', { id: 'send', type: 'submit', textContent: 'Send' }), bar = el('div', { className: 'bar' }), out = el('pre', { hidden: true }), cmd = el('pre')
+  const copy = el('button', { id: 'copy', type: 'button', textContent: 'Copy', onclick: () => navigator.clipboard.writeText(cmd.textContent).then(() => { copy.textContent = 'Copied'; setTimeout(() => copy.textContent = 'Copy', 1200) }) })
+
+  function request() {
+    let url = o.path; const query = new URLSearchParams(), headers = {}
+    for (const [p, i] of inputs) {
+      if (p.in === 'path') url = url.replace('{' + p.name + '}', encodeURIComponent(i.value))
+      else if (i.value === '') continue
+      else if (p.in === 'query') (kind(p.schema).endsWith('[]') ? i.value.split(',') : [i.value]).forEach((v) => query.append(p.name, v))
+      else if (p.in === 'header') headers[p.name] = i.value
+    }
+    if (query.size) url += '?' + query
+    if (guard && auth.value) guard.type === 'http' ? headers.Authorization = 'Bearer ' + auth.value : headers[guard.name] = auth.value
+    const init = { method: o.verb.toUpperCase(), headers }
+    if (area) { headers['Content-Type'] = body[0]; init.body = area.value }
+    if (isForm) {
+      const f = body[0].startsWith('multipart') ? new FormData() : new URLSearchParams()
+      for (const [k, i] of parts) if (i.type === 'file' ? i.files[0] : i.value !== '') f.append(k, i.type === 'file' ? i.files[0] : i.value)
+      init.body = f
+    }
+    return [location.origin + url, init]
+  }
+  const quote = (s) => String.fromCharCode(39) + String(s).split(String.fromCharCode(39)).join(String.fromCharCode(39, 92, 39, 39)) + String.fromCharCode(39)
+  function curl() {
+    const [url, init] = request(), line = ['curl' + (init.method === 'GET' ? '' : ' -X ' + init.method) + ' ' + quote(url)]
+    for (const [k, v] of Object.entries(init.headers)) line.push('-H ' + quote(k + ': ' + (guard && v.includes(auth.value) && auth.value ? '$TOKEN' : v)))
+    if (area) line.push('-d ' + quote(area.value.replace(/\s*\n\s*/g, ' ')))
+    if (isForm) for (const [k, i] of parts) if (i.value) line.push('-F ' + quote(k + '=' + (i.type === 'file' ? '@' + i.files[0].name : i.value)))
+    cmd.textContent = line.join(' \\\n  ')
+  }
+  const field = (name, input) => el('label', {}, el('span', { textContent: name }), input)
+  const form = el('form', { oninput: curl, async onsubmit(e) {
+    e.preventDefault(); send.disabled = true
+    const [url, init] = request(), t = performance.now()
+    try {
+      const r = await fetch(url, init), raw = await r.text(), ms = performance.now() - t
+      let shown = raw; try { shown = JSON.stringify(JSON.parse(raw), null, 2) } catch {}
+      bar.replaceChildren(el('span', { className: r.ok ? 'ok' : 'bad', textContent: (r.status + ' ' + r.statusText).trim() }), el('span', { textContent: ms.toFixed(1) + ' ms' }))
+      out.textContent = shown.length > 200000 ? shown.slice(0, 200000) + '\n…' : shown; out.hidden = !raw
+    } catch (err) { bar.replaceChildren(el('span', { className: 'bad', textContent: String(err.message || err) })); out.hidden = true }
+    send.disabled = false
+  } }, ...(key ? [field(guard.type === 'http' ? 'Token' : guard.name, key)] : []), ...inputs.map(([p, i]) => field(p.name, i)), ...parts.map(([k, i]) => field(k, i)), area ? field('Body', area) : null || '', send)
+  $('live').replaceChildren(form, bar, out, el('div', { className: 'bar' }, el('b', { textContent: 'curl' }), copy), cmd)
+  curl()
+}
+const pick = () => { const o = ops.find((x) => '#' + x.id === decodeURI(location.hash)) || ops[0]; if (o) { show(o); $('read').parentNode.scrollTop = 0 } }
+$('find').addEventListener('input', list)
+addEventListener('hashchange', pick)
+addEventListener('keydown', (e) => { if (e.key === '/' && !/INPUT|TEXTAREA/.test(document.activeElement.tagName)) { e.preventDefault(); $('find').focus() } })
+fetch('__SPEC__').then((r) => r.json()).then((d) => {
+  doc = d; $('title').append(el('span', { textContent: d.info.version }))
+  for (const [path, item] of Object.entries(d.paths)) for (const verb of VERBS) if (item[verb]) ops.push({ id: verb + path, verb, path, op: item[verb] })
+  pick()
+})
+</script>
+</body>
+</html>
+"#

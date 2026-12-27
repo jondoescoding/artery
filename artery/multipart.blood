@@ -1,0 +1,86 @@
+/// File uploads: `multipart/form-data` bodies (RFC 7578), read whole within the route's `max_body`.
+namespace artery
+
+/// One field or file of an upload. `filename` is empty for a plain field.
+@derive(Eq, Show)
+pub struct Part {
+    pub name: str,
+    pub filename: str = "",
+    pub content_type: str = "text/plain",
+    pub data: Vec<u8>,
+}
+
+/// The part's bytes as text; empty when they are not UTF-8.
+pub fn Part.text(p: Part) -> str { std.bytes.to_str(p.data.view_of()) ?? "" }
+
+/// The parts of `req`'s body, or a 422 problem for a body that is not a whole multipart form.
+pub fn parts(req: http.Request) -> Vec<Part> fails { http.Answered } {
+    let kind = req.header("Content-Type") ?? ""
+    if !std.text.ascii_lower_str(kind).starts_with("multipart/form-data") { fail unreadable("the body is not multipart/form-data") }
+    let boundary = attribute(kind, "boundary")
+    if boundary.len() == 0 || boundary.len() > 70 { fail unreadable("the boundary is missing") }
+    split_parts(req.body_bytes(), boundary)?
+}
+
+priv fn unreadable(detail: str) -> http.Answered { http.Answered { answer: http.problem(422, detail) } }
+
+/// `name`'s value in a header such as `form-data; name="a"; filename="b.txt"`.
+priv fn attribute(header: str, name: str) -> str {
+    let quoted: bool = false
+    let start: u64 = 0
+    let parts: Vec<str> = []
+    for i in 0..header.len() {
+        if header.byte(i) == '"' && (i == 0 || header.byte(i - 1) != '\\') { quoted = !quoted }
+        if header.byte(i) == ';' && !quoted { parts.push(header[start..i].clone()); start = i + 1 }
+    }
+    parts.push(header[start..header.len()].clone())
+    for part in parts {
+        let at = std.text.find(part, "=") ?? continue
+        if !std.text.eq_ignore_ascii_case(std.text.trim(part[0..at]), name) { continue }
+        let value = std.text.trim(part[at + 1..part.len()])
+        if value.len() >= 2 && value.starts_with("\"") && value.ends_with("\"") {
+            let inner: str = value[1..value.len() - 1].clone()
+            return std.text.replace(inner, "\\\"", "\"").clone()
+        }
+        return value.clone()
+    }
+    ""
+}
+
+priv fn split_parts(body: [u8], boundary: str) -> Vec<Part> fails { http.Answered } {
+    let mark: str = "--$boundary"
+    let next: str = "\r\n--$boundary"
+    let end = body.len
+    let at = std.bytes.find(body, 0, end, mark)
+    if at == end { fail unreadable("the first boundary is missing") }
+    at += mark.len()
+    let out: Vec<Part> = []
+    loop {
+        if at + 2 <= end && body[at..at + 2] == b"--" { return out }
+        if at + 2 > end || body[at..at + 2] != b"\r\n" { fail unreadable("a boundary line is damaged") }
+        at += 2
+        let head_end = std.bytes.find(body, at, end, "\r\n\r\n")
+        if head_end == end { fail unreadable("a part has no header") }
+        let stop = std.bytes.find(body, head_end + 4, end, next)
+        if stop == end { fail unreadable("the last boundary is missing") }
+        let head = std.bytes.to_str(body[at..head_end]) ?? fail unreadable("a part header is not text")
+        let part = Part { name: "", data: body[head_end + 4..stop].to_vec() }
+        for line in std.text.split(head, "\r\n") {
+            let colon = std.text.find(line, ":") ?? continue
+            let value = std.text.trim(line[colon + 1..line.len()])
+            let key: str = line[0..colon].clone()
+            match std.text.ascii_lower_str(key) {
+                "content-disposition" => {
+                    part.name = attribute(value, "name")
+                    part.filename = attribute(value, "filename")
+                },
+                "content-type" => part.content_type = value.clone(),
+                _ => (),
+            }
+        }
+        if part.name.len() == 0 { fail unreadable("a part has no name") }
+        out.push(part)
+        if out.len() > 1000 { fail unreadable("there are more than 1000 parts") }
+        at = stop + next.len()
+    }
+}

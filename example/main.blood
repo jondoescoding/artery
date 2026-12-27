@@ -1,64 +1,124 @@
+/// A small notes API that uses each part of artery: `blood run example.main`, then /docs.
 namespace example
 
+pub type Words = str where self.len() > 0 && self.len() <= 280
 pub type Limit = u64 where self > 0 && self <= 500
 
-@derive(std.Json, std.JsonSchema)
+@derive(std.Json, std.JsonSchema, Eq, Show)
 pub struct Note { pub id: u64, pub text: str }
 
 @derive(std.Json, std.JsonSchema)
-pub struct Search { 
+pub struct Draft {
+    /// What the note says
+    pub text: Words,
+}
+
+@derive(std.Json, std.JsonSchema)
+pub struct Search {
     /// Words to look for
-    pub text: str, pub limit: Limit = Limit(50) }
+    pub text: str,
+    pub limit: Limit = Limit(50),
+}
 
 @derive(artery.Param)
 @artery.Param(min: 1, max: 100)
 pub struct Page { pub value: u64 }
 
-pub service Store {
-    fn load(id: u64) -> Option<Note>
-}
-pub layer Store.Live: Store {
-    fn load(id: u64) -> Option<Note> { if id == 1 { .Some(Note { id, text: "milk" }) } else { .None } }
-}
-
 @derive(http.Api, artery.Docs)
 pub service Notes {
-    @http.get(path: "/notes/{id}")
+    /// List notes
+    @http.get(path: "/notes", public: true)
+    @http.query_params(page, q)
+    fn list(page: Option<Page>, q: Option<str>) -> Vec<Note>
+
+    /// Read one note
+    @http.get(path: "/notes/{id}", public: true)
     fn get(id: u64) -> Note fails { std.NotFound }
 
+    /// Add a note
+    @http.post(path: "/notes", status: 201)
+    @http.body(draft)
+    fn add(draft: Draft) -> Note
+
+    /// Find notes
     @http.post(path: "/notes/search")
     @http.body(search)
     fn search(search: Search) -> Vec<Note>
 
-    /// List notes
-    @http.get(path: "/notes")
-    @http.query_params(page, q)
-    fn list(page: Option<Page>, q: Option<str>) -> Vec<Note>
+    /// Upload files as notes
+    @http.post(path: "/notes/upload", status: 201)
+    @http.request(req)
+    fn upload(req: http.Request) -> Vec<Note> fails { http.Answered }
 }
-pub layer Notes.Live: Notes needs { Store } {
-    fn get(id: u64) -> Note fails { std.NotFound } { Store.load(id) ?? fail std.NotFound {} }
-    fn search(search: Search) -> Vec<Note> { [Note { id: search.limit, text: search.text.clone() }] }
+
+/// Notes in memory. `made` gets each new note, for work that runs after the reply.
+pub layer Notes.Memory(made: std.sync.Channel<Note>): Notes {
+    let notes: std.sync.Shared<std.sync.Mutex<Vec<Note>>> = std.sync.Shared.new_mutex<Vec<Note>>([])
+
     fn list(page: Option<Page>, q: Option<str>) -> Vec<Note> {
-        [Note { id: if page is .Some(p) { p.value } else { 1 }, text: (q ?? "all").clone() }]
+        let skip: u64 = if page is .Some(p) { (p.value - 1) * 20 } else { 0 }
+        let words: str = (q ?? "").clone()
+        std.sync.Shared.with_mutex(notes, { ns => [n.clone() for n in ns if n.id > skip && n.id <= skip + 20 && n.text.contains(words)] })
+    }
+    fn get(id: u64) -> Note fails { std.NotFound } {
+        std.sync.Shared.with_mutex(notes, { ns => ns.find({ n => n.id == id }) }) ?? fail std.NotFound {}
+    }
+    fn add(draft: Draft) -> Note { keep(notes, made, draft.text) }
+    fn search(search: Search) -> Vec<Note> {
+        std.sync.Shared.with_mutex(notes, { ns => [n.clone() for n in ns if n.id <= search.limit && n.text.contains(search.text)] })
+    }
+    fn upload(req: http.Request) -> Vec<Note> fails { http.Answered } {
+        [keep(notes, made, p.text()) for p in artery.parts(req)?]
     }
 }
 
-fn info() -> artery.Info { artery.Info { title: "Notes", contract: Notes.Http.contract(), schemas: Notes.schemas() } }
+priv fn keep(notes: std.sync.Shared<std.sync.Mutex<Vec<Note>>>, made: std.sync.Channel<Note>, text: str) -> Note {
+    let note = std.sync.Shared.with_mutex(notes, { mut ns =>
+        let n = Note { id: ns.len() + 1, text: text.clone() }
+        ns.push(n.clone())
+        n
+    })
+    let _ = made.try_send(note.clone())
+    note
+}
+
+/// Answers each message with the same words.
+pub layer Echo: artery.Sockets needs { std.sys.Net } {
+    fn paths() -> Vec<str> { ["/echo"] }
+    fn connected(mut socket: artery.Socket, _target: str) {
+        while socket.receive_text() is .Some(words) { socket.send("you said $words") }
+    }
+}
+
+fn info() -> artery.Info {
+    artery.Info {
+        title: "Notes",
+        contract: Notes.Http.contract(),
+        schemas: Notes.schemas(),
+        auth: .Bearer { token: "secret" },
+        cors: http.CorsConfig { allow_origins: ["*"] },
+    }
+}
 
 pub fn main() fails { std.sys.IoError, http.RouteConflict } {
     let api = info()
-    provide { std.sys.Host, Store.Live, Notes.Live, Notes.Http.App, artery.App(api) } { artery.serve(8080)? }
+    let made: std.sync.Channel<Note> = std.sync.Channel.new<Note>(100)
+    defer std.sync.Channel.release(move made)
+    provide { std.sys.Host, std.tasks.PoolTasks, Echo, Notes.Memory(made), Notes.Http.App, artery.App(api) } {
+        let signals = artery.hold_signals()?
+        defer signals.close() ?? ()
+        scope {
+            let after = fork { announce(made) }
+            defer { std.sync.Channel.close(made); std.tasks.Task.join_ok(move after) }
+            artery.serve_sockets(8080)?
+        }
+    }
 }
 
-test "routes, refusals and the document" {
-    let api = info()
-    provide { std.sys.Clock.Test, std.sys.Stdio.Capture, std.sys.Fs.Empty, Store.Live, Notes.Live, Notes.Http.App, artery.App(api) } {
-        assert http.call(.Get, "/notes/1").status == 200
-        assert http.call(.Get, "/notes/2").status == 404
-        assert http.call(.Post, "/notes/search", "Content-Type: application/json\r\n", "{\"text\":\"a\",\"limit\":0}").status == 422
-        assert http.call(.Get, "/docs").status == 200
-        assert http.call(.Get, "/notes?page=7&q=milk").status == 200
-        assert http.call(.Get, "/notes?page=101").status == 400
-        let _ = dbg(std.text.show(http.call(.Get, "/openapi.json").body))
+/// Runs after each reply, as a FastAPI background task does.
+fn announce(made: std.sync.Channel<Note>) needs { std.sys.Stdio } {
+    loop {
+        let note = made.recv() ?? break
+        std.sys.Stdio.write_out("{\"event\":\"note_added\",\"id\":${note.id}}\n") ?? ()
     }
 }

@@ -1,0 +1,184 @@
+/// WebSocket routes. One task runs each connection, so a handler reads and writes in order, as a
+/// FastAPI `websocket` function does.
+namespace artery
+
+/// The app's WebSocket routes.
+pub shareable service Sockets {
+    /// The path patterns that answer a WebSocket.
+    fn paths() -> Vec<str>
+    /// Whether `req` may connect. A refused one gets 403.
+    fn allow(_req: http.Request) -> bool { true }
+    /// Runs one connection. It closes when this returns. `target` is the request's path and query.
+    fn connected(mut socket: Socket, target: str)
+}
+
+/// An open WebSocket.
+pub linear struct Socket {
+    priv fd: std.os.Fd,
+    priv rx: std.bytes.Bytes,
+    priv open: bool,
+}
+
+/// The largest message a socket takes, in bytes.
+pub const MAX_MESSAGE: u64 = 1_048_576
+
+/// Sends a text message. A closed connection drops it.
+pub fn Socket.send(mut s: Socket, message: str) needs { std.sys.Net } { write_frame(mut s, 1, message) }
+
+/// Sends a binary message.
+pub fn Socket.send_bytes(mut s: Socket, message: [u8]) needs { std.sys.Net } { write_frame(mut s, 2, message) }
+
+priv fn write_frame(mut s: Socket, opcode: u8, payload: [u8]) needs { std.sys.Net } {
+    if !s.open { return }
+    let frame = http.ws_encode_frame(true, opcode, payload, .None)
+    try { std.sys.Net.send(s.fd, frame.view_of())? } catch { _ => s.open = false }
+}
+
+/// Waits for the next message; `.None` once the connection is closed.
+pub fn Socket.receive(mut s: Socket) -> Option<Vec<u8>> needs { std.sys.Net } {
+    let message: Vec<u8> = []
+    let started: bool = false
+    while s.open {
+        match http.ws_decode_frame(s.rx.view_of(), MAX_MESSAGE) {
+            .Incomplete => {
+                let n: u64 = std.sys.Net.recv_upto(s.fd, mut s.rx, 65536) ?? 0
+                if n == 0 { s.open = false }
+            },
+            .TooLarge { .. } => s.finish(1009),
+            .Malformed => s.finish(1002),
+            .Frame { frame, consumed } => {
+                s.rx = std.bytes.Bytes.from_vec(s.rx.view_range(consumed, s.rx.len()).to_vec())
+                if !frame.masked { s.finish(1002); continue }
+                match frame.opcode {
+                    8 => s.finish(1000),
+                    9 => write_frame(mut s, 10, frame.payload.view_of()),
+                    10 => (),
+                    op => {
+                        if (op == 0) != started { s.finish(1002); continue }
+                        started = true
+                        if message.len() + frame.payload.len() > MAX_MESSAGE { s.finish(1009); continue }
+                        message.append_cloned(frame.payload)
+                        if frame.fin { return .Some(message) }
+                    },
+                }
+            },
+        }
+    }
+    .None
+}
+
+/// Waits for the next message as text.
+pub fn Socket.receive_text(mut s: Socket) -> Option<str> needs { std.sys.Net } {
+    let bytes = s.receive() ?? return .None
+    match (try std.bytes.to_str(bytes.view_of())) {
+        .Ok(t) => .Some(t.clone()),
+        .Err(_) => { s.finish(1007); .None },
+    }
+}
+
+/// Sends a close frame with `code` and stops the connection.
+pub fn Socket.finish(mut s: Socket, code: u16) needs { std.sys.Net } {
+    let payload: [u8; 2] = [(code >> 8).to_u8(), (code & 255).to_u8()]
+    write_frame(mut s, 8, payload)
+    s.open = false
+}
+
+/// A connection that finished its handshake and waits for its task.
+priv linear struct Waiting { conn: http.DetachedConn, target: str }
+
+priv const SOCKET_ID: u32 = 4_100_000_000
+
+/// Lifts the app to an exchange that also answers the handshakes of `Sockets.paths()`.
+priv layer WithSockets(queue: std.sync.Channel<Waiting>): http.Exchange needs { http.App, Sockets } {
+    let targets: std.sync.Shared<std.sync.Mutex<std.Map<u64, str>>> = std.sync.Shared.new_mutex<std.Map<u64, str>>(std.Map.new())
+
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        http.App.routes(mut b)?
+        let id: u32 = SOCKET_ID
+        for p in Sockets.paths() { b.add(.Get, p, id)?; id += 1 }
+    }
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if req.route_id < SOCKET_ID || req.route_id == http.NO_ROUTE { return .Reply(http.App.handle(mut req)) }
+        let key = http.websocket_accept_key(req.header("Sec-WebSocket-Key") ?? "")
+        let asks: bool = std.text.eq_ignore_ascii_case(req.header("Upgrade") ?? "", "websocket")
+        if !asks || key.len() == 0 || (req.header("Sec-WebSocket-Version") ?? "") != "13" {
+            return .Reply(http.Response.status_problem(426).with_header("Upgrade", "websocket"))
+        }
+        if !Sockets.allow(req) { return .Reply(http.Response.status_problem(403)) }
+        let target = "${std.text.from_utf8_lossy(req.path())}?${std.text.from_utf8_lossy(req.query())}"
+        std.sync.Shared.with_mutex(targets, { mut t => let _ = t.insert(meta.conn_id.raw(), target.clone()) })
+        .Upgrade { head: accept_head(key) }
+    }
+
+    fn on_upgrade(meta: http.RequestMeta, _flight: http.FlightId, move conn: http.DetachedConn) -> Option<http.DetachedConn> {
+        let target = std.sync.Shared.with_mutex(targets, { mut t => t.remove(meta.conn_id.raw()) }) ?? ""
+        match queue.send(Waiting { conn, target }) {
+            .Ok(_) => .None,
+            .Err(.Closed { item } | .Full { item }) => { let Waiting { conn, .. } = item; .Some(conn) },
+        }
+    }
+}
+
+priv fn accept_head(key: str) -> http.ResponseHead {
+    let head = http.ResponseHead.new(101)
+    head.headers.set("Upgrade", "websocket") ?? ()
+    head.headers.set("Connection", "Upgrade") ?? ()
+    head.headers.set("Sec-WebSocket-Accept", key) ?? ()
+    head
+}
+
+/// Stops the server when a signal waits.
+priv layer StopOnSignal(signals: std.sys.SignalWatcher): http.Ticker needs { std.sys.Signals } {
+    fn on_tick(_now_ms: u64) -> http.TickAction {
+        let pending: bool = (std.sys.Signals.try_recv(signals) ?? .None) is .Some(_)
+        if pending { .Stop } else { .Continue }
+    }
+}
+
+/// `artery.serve` for an app that also has `Sockets`. It serves up to
+/// [[MAX_SOCKETS]] connections at once.
+pub fn serve_sockets(port: u16, options: http.ServeOptions = http.ServeOptions { addr: http.ANY_ADDR, tick_ms: .Some(200) })
+    needs { http.App, Sockets, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.tasks.Tasks } fails { std.sys.IoError, http.RouteConflict } {
+    let listener = http.listen_reuseport_on(options.addr, port)?
+    defer { std.sys.Net.close(move listener) ?? () }
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer signals.close() ?? ()
+    let queue: std.sync.Channel<Waiting> = std.sync.Channel.unbounded<Waiting>()
+    defer std.sync.Channel.close_drain(move queue) { move w => w.drop() }
+    scope {
+        let token = std.tasks.scope_token()
+        let accept = fork { accept_all(queue) }
+        defer { token.cancel(); std.tasks.Task.join_ok(move accept) }
+        provide { http.SseHub.None, http.WorkerLane.None, http.PipeLane.None, WithSockets(queue), StopOnSignal(signals) } { http.serve_exchange_on(listener, options)? }
+    }
+}
+
+/// How many connections one process serves at once. The rest wait for a free task.
+pub const MAX_SOCKETS: u64 = 200
+
+priv fn accept_all(queue: std.sync.Channel<Waiting>) needs { Sockets, std.sys.Net, std.tasks.Tasks } {
+    let _ = std.tasks.for_n_bounded(MAX_SOCKETS, MAX_SOCKETS, { _ =>
+        loop {
+            let next = queue.recv() ?? break
+            run_socket(move next)
+        }
+    })
+}
+
+priv fn Waiting.drop(move w: Waiting) needs { std.sys.Net } {
+    let Waiting { conn, .. } = w
+    let (fd, _rx) = conn.into_fd()
+    std.sys.Net.close_quiet(move fd)
+}
+
+priv fn run_socket(move w: Waiting) needs { Sockets, std.sys.Net } {
+    let Waiting { conn, target } = w
+    let (fd, rx) = conn.into_fd()
+    std.sys.Net.set_nonblocking(fd, false) ?? ()
+    let socket = Socket { fd, rx, open: true }
+    Sockets.connected(mut socket, target)
+    socket.finish(1000)
+    let Socket { fd, .. } = socket
+    std.sys.Net.close_quiet(move fd)
+}

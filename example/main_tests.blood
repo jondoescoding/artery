@@ -1,0 +1,20 @@
+namespace example
+
+const JSON: str = "Authorization: Bearer secret\r\nContent-Type: application/json\r\n"
+
+test "notes: add, read, find and refuse" {
+    let api = info()
+    let made: std.sync.Channel<Note> = std.sync.Channel.new<Note>(10)
+    defer std.sync.Channel.release(move made)
+    provide { std.sys.Clock.Test, std.sys.Stdio.Capture, std.sys.Fs.Empty, Notes.Memory(made), Notes.Http.App, artery.App(api) } {
+        assert http.call(.Post, "/notes", "", "{\"text\":\"milk\"}").status == 401
+        assert http.call(.Post, "/notes", JSON, "{\"text\":\"milk\"}").status == 201
+        assert http.call(.Post, "/notes", JSON, "{\"text\":\"\"}").status == 422
+        assert http.call(.Post, "/notes", JSON, "{\"text\":").status == 422
+        assert http.call(.Post, "/notes/search", JSON, "{\"text\":\"mi\",\"limit\":501}").status == 422
+        assert http.call(.Post, "/notes/search", JSON, "{\"text\":\"mi\"}").status == 200
+        assert http.call(.Get, "/notes/1").status == 200
+        assert http.call(.Get, "/notes/2").status == 404
+        assert made.try_recv() is .Ok(_)
+    }
+}

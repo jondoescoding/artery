@@ -84,6 +84,9 @@ pub layer artery.App(info: Info): http.App needs { http.App, std.sys.Clock, std.
         } else {
             http.App.handle(mut req)
         }
+        if res.status == 405 && res.content_type.starts_with("text/plain") {
+            res = http.Response.status_problem(405).with_header("Allow", res.header("Allow") ?? "")
+        }
         if info.cors.allow_origins.len() > 0 { req.apply_cors(mut res, info.cors) }
         if info.log { log_line(req, res.status, std.sys.Clock.now() - began) }
         res
@@ -106,12 +109,18 @@ priv fn log_line(req: http.Request, status: u16, took_ns: u64) needs { std.sys.S
     std.sys.Stdio.write_out("{\"level\":\"$level\",\"event\":\"request\",\"method\":\"${http.method_name(req.method())}\",\"route\":${std.json.encode(route)},\"status\":$status,\"duration_us\":${took_ns / 1000}}\n") ?? ()
 }
 
+/// Takes SIGINT and SIGTERM for the whole process. Call it before the first `fork`, or that
+/// task's thread lets a signal end the process with no drain.
+pub fn hold_signals() -> std.sys.SignalWatcher needs { std.sys.Signals } fails { std.sys.IoError } {
+    std.sys.Signals.open([.Int, .Term])?
+}
+
 /// Serves the provided app on every interface until SIGINT or SIGTERM, then lets open requests end.
 pub fn serve(port: u16, options: http.ServeOptions = http.ServeOptions { addr: http.ANY_ADDR })
     needs { http.App, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals } fails { std.sys.IoError, http.RouteConflict } {
     let listener = http.listen_reuseport_on(options.addr, port)?
     defer { std.sys.Net.close(move listener) ?? () }
-    let signals = std.sys.Signals.open([.Int, .Term])?
+    let signals = hold_signals()?
     defer signals.close() ?? ()
     http.serve_on_signals(listener, signals, options, { _ => .Continue })?
 }

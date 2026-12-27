@@ -1,21 +1,16 @@
 namespace artery
 
-@derive(Param)
-@Param(min: 1, max: 9)
-struct Digit { value: u64 }
+@derive(Param) @Param(min: 1, max: 9) struct Digit { value: u64 }
 
-@derive(Param)
-@Param(min: 2, max: 4)
-struct Code { value: str }
+@derive(Param) @Param(min: 2, max: 4) struct Code { value: str }
 
 @derive(std.Json, std.JsonSchema)
 struct Row { id: u64, size: Size = Size(3), note: str = "none" }
 type Size = u64 where self > 0 && self <= 8
 
-@derive(http.Api, Docs)
+@derive(Api)
 service Rows {
     @http.get(path: "/open", public: true)
-    @http.query_params(digit, code)
     fn open(digit: Option<Digit>, code: Option<Code>) -> Vec<Row>
     @http.get(path: "/rows/{digit}")
     fn row(digit: Digit) -> Row fails { std.NotFound }
@@ -34,8 +29,8 @@ fn status(path: str, headers: str = "") -> u16 needs { http.App } { http.call(.G
 test "limits on query and path values" {
     let api = info(.Open)
     provide { std.sys.Clock.Test, std.sys.Stdio.Capture, std.sys.Fs.Empty, Rows.Fixed, Rows.Http.App, App(api) } {
-        for (path, want) in [("/open", 200u16), ("/open?digit=9&code=abcd", 200), ("/open?digit=0", 400), ("/open?digit=10", 400),
-            ("/open?digit=-1", 400), ("/open?digit=18446744073709551615", 400), ("/open?code=a", 400), ("/open?code=abcde", 400),
+        for (path, want) in [("/open", 200u16), ("/open?digit=9&code=abcd", 200), ("/open?digit=0", 422), ("/open?digit=10", 422),
+            ("/open?digit=-1", 422), ("/open?digit=18446744073709551615", 422), ("/open?code=a", 422), ("/open?code=abcde", 422),
             ("/rows/3", 200), ("/rows/9", 404), ("/rows/0", 404), ("/nothing", 404)] {
             assert status(path) == want
         }

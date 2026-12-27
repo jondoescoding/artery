@@ -20,15 +20,12 @@ pub struct Search {
     pub limit: Limit = Limit(50),
 }
 
-@derive(artery.Param)
-@artery.Param(min: 1, max: 100)
-pub struct Page { pub value: u64 }
+@derive(artery.Param) @artery.Param(min: 1, max: 100) pub struct Page { pub value: u64 }
 
-@derive(http.Api, artery.Docs)
+@derive(artery.Api)
 pub service Notes {
     /// List notes
     @http.get(path: "/notes", public: true)
-    @http.query_params(page, q)
     fn list(page: Option<Page>, q: Option<str>) -> Vec<Note>
 
     /// Read one note
@@ -37,12 +34,10 @@ pub service Notes {
 
     /// Add a note
     @http.post(path: "/notes", status: 201)
-    @http.body(draft)
     fn add(draft: Draft) -> Note
 
     /// Find notes
     @http.post(path: "/notes/search")
-    @http.body(search)
     fn search(search: Search) -> Vec<Note>
 
     /// Upload files as notes

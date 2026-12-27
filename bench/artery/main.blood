@@ -1,0 +1,45 @@
+namespace shop
+
+@derive(std.Json, std.JsonSchema) struct Item { id: u64, name: str, price: u64, tags: Vec<str> }
+@derive(std.Json, std.JsonSchema) struct Line { item: u64, count: Count }
+@derive(std.Json, std.JsonSchema) struct Order { customer: str, lines: Vec<Line> }
+@derive(std.Json, std.JsonSchema) struct Receipt { customer: str, total: u64, lines: u64 }
+type Count = u64 where self > 0 && self <= 99
+@derive(artery.Param) @artery.Param(min: 1, max: 5) struct Page { value: u64 }
+
+@derive(artery.Api)
+service Shop {
+    @http.get(path: "/health") fn health() -> str { "ok" }
+
+    @http.get(path: "/items")
+    fn items(page: Option<Page>) -> Vec<Item> {
+        let first = ((page ?? Page { value: 1 }).value - 1) * 20
+        Shop.stock(first, first + 20)
+    }
+
+    @http.get(path: "/items/{id}")
+    fn item(id: u64) -> Item fails { std.NotFound } {
+        if id == 0 || id > 100 { fail std.NotFound {} }
+        Shop.stock(id - 1, id).get(0)?
+    }
+
+    @http.post(path: "/orders", status: 201)
+    fn order(order: Order) -> Receipt fails { std.NotFound } {
+        let total: u64 = 0
+        for line in order.lines { total += Shop.item(line.item)?.price * line.count }
+        Receipt { customer: order.customer.clone(), total, lines: order.lines.len() }
+    }
+
+    fn stock(from: u64, to: u64) -> Vec<Item>
+}
+
+fn first_items() -> Vec<Item> { [Item { id: i, name: "item $i", price: i * 10, tags: ["new", "blue"] } for i in 1..101] }
+layer Shop.Live: Shop {
+    let all: Vec<Item> = first_items()
+    fn stock(from: u64, to: u64) -> Vec<Item> { all[from..to].to_vec() }
+}
+
+pub fn main() fails { std.sys.IoError, http.RouteConflict } {
+    let api = artery.Info { log: false, ..Shop.api("Shop") }
+    provide { std.sys.Host, Shop.Live, Shop.Http.App, artery.App(api) } { artery.serve(8000)? }
+}

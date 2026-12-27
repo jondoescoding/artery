@@ -1,4 +1,4 @@
-/// `@derive(artery.Docs)`: the JSON Schema of every type a service takes or returns.
+/// `@derive(artery.Api)`: routes, a typed client and the JSON Schema of every type, from one service.
 namespace artery
 
 /// One named schema under `components.schemas`.
@@ -7,10 +7,64 @@ pub struct Schema {
     pub value: std.json.Value,
 }
 
-/// `@derive(http.Api, artery.Docs)` on a service writes `{T}.schemas()`, which the OpenAPI
-/// document and the docs page read.
-@deriver(derive_docs, outputs: ["fn {T}.schemas"], uses: [Schema, push_schema, push_field, new_schemas, std.Vec])
-pub trait Docs {}
+/// Turns a service into an API: `http.Api`'s router and typed client, plus `{T}.api(title)`, which
+/// [[App]] serves with docs. A method with a route attribute is a route and may hold its body. A
+/// method with none is a dependency: a layer gives it, and a test can give another. Write those
+/// after the routes.
+@deriver(
+    derive_service,
+    attrs: http.Api.Attrs,
+    outputs: [
+        "struct {T}.Http",
+        "struct {T}.Http.Routes",
+        "enum {T}.Http.Route",
+        "struct {T}.Http.Url",
+        "fn {T}.Http.Routes.register",
+        "impl http.ApiTable for {T}.Http.Routes",
+        "fn {T}.Http.Url.of",
+        "fn {T}.Http.contract",
+        "fn {T}.Http.handle",
+        "layer {T}.Http.App",
+        "struct {T}.Http.Client",
+        "fn {T}.Http.Url.{op}",
+        "fn {T}.Http.Client.{op}",
+        "fn {T}.schemas",
+        "fn {T}.api",
+    ],
+    uses: [
+        http.get, http.post, http.put, http.patch, http.delete, http.head, http.options, http.query, http.connect,
+        http.trace, http.mount, http.query_params, http.query_struct, http.last_wins, http.headers, http.cookies,
+        http.body, http.form, http.raw_body, http.request, http.ApiTable, http.ApiContract, http.EndpointContract,
+        http.ParamContract, http.ParamIn, http.internal.ParamMode, http.internal.PathMode, http.App, http.At,
+        http.Response, http.Answered, http.RouterBuilder, http.RouteKind, http.ParamEncoding, http.BodyPlan,
+        http.Method, std.Vec, http.internal.query_write_req, http.internal.query_write_opt,
+        http.internal.query_write_vec, http.internal.u32_sat_add, http.internal.u8_sat_add,
+        http.internal.current_param_count, http.internal.require_zero_params, http.internal.register_leaf,
+        http.internal.register_mount, http.internal.layout_mount, http.internal.new_params, http.internal.new_errors,
+        http.internal.push_endpoint, http.internal.push_param, http.internal.push_error,
+        http.internal.mount_endpoints, http.internal.make_contract, http.internal.make_endpoint,
+        http.internal.make_param, http.internal.opt_u64, http.internal.url_new, http.internal.url_lit,
+        http.internal.url_param, http.internal.url_wildcard, http.internal.url_query_struct,
+        http.internal.url_append_query, http.internal.url_join, http.internal.url_join_mount, http.internal.unmatched,
+        http.internal.match_offset, http.internal.in_range, http.internal.take_at, http.internal.unpack_at,
+        http.internal.into_request, http.internal.swap_table, http.internal.req_head, http.internal.req_body_bytes,
+        http.internal.path_param, http.internal.query_pairs, http.internal.query_req, http.internal.query_opt,
+        http.internal.query_vec, http.internal.query_struct, http.internal.header_req, http.internal.header_opt,
+        http.internal.cookie_req, http.internal.cookie_opt, http.internal.body_json, http.internal.body_form,
+        http.internal.body_raw_vec, http.internal.response_empty, http.internal.response_text,
+        http.internal.response_bytes, http.internal.response_json, http.internal.with_empty, http.internal.with_text,
+        http.internal.with_bytes, http.internal.with_json, http.internal.error_response, http.Call,
+        http.ClientRequest, http.ClientResponse, http.internal.client_mount_base, http.internal.client_request,
+        http.internal.client_header_req, http.internal.client_header_opt, http.internal.client_cookie_req,
+        http.internal.client_cookie_opt, http.internal.client_body_json, http.internal.client_body_form,
+        http.internal.client_body_slice, http.internal.client_body_vec, http.internal.client_send,
+        http.internal.client_recv_empty, http.internal.client_recv_text, http.internal.client_recv_bytes,
+        http.internal.client_recv_json, http.internal.client_recv_with_empty, http.internal.client_recv_with_text,
+        http.internal.client_recv_with_bytes, http.internal.client_recv_with_json, Schema, push_schema, push_field,
+        new_schemas, Info, make_info,
+    ],
+)
+pub trait Api {}
 
 pub fn new_schemas() -> Vec<Schema> { [] }
 
@@ -122,31 +176,101 @@ priv fn collect(s: std.meta.Schema, ty: std.meta.Ty, mut out: Vec<Named>) {
     }
 }
 
-@budget(max_steps: 2000000)
-pub fn derive_docs(s: std.meta.Schema) -> std.meta.DerivePlan {
-    try { plan_docs(s)? } catch {
+/// An app's description with the kit's defaults.
+pub fn make_info(title: str, move contract: http.ApiContract, move schemas: Vec<Schema>) -> Info {
+    Info { title: title.clone(), contract, schemas }
+}
+
+/// `op` with each parameter's place written down, by FastAPI's rule. A name in the path is a path
+/// value. On POST, PUT and PATCH a struct is the JSON body, unless it is an `artery.Param`. Any
+/// other is a query value. An
+/// attribute that names the parameter wins.
+priv fn place_params(s: std.meta.Schema, op: std.meta.OpSig) -> std.meta.OpSig fails { std.meta.Refused } {
+    let path: str = ""
+    let writes: bool = false
+    let named: Vec<str> = []
+    let query_def = std.meta.declared_use(s, "http.query_params")?
+    let body_def = std.meta.declared_use(s, "http.body")?
+    for a in op.attrs {
+        let by: str = std.meta.def_info(s, a.by).path
+        if by == "http.mount" { return op.clone() }
+        if by == "http.post" || by == "http.put" || by == "http.patch" { writes = true }
+        for arg in a.args {
+            if arg.key == "path" && arg.value is .Str { value } { path = value.clone() } else { named.push(arg.key.clone()) }
+        }
+    }
+    let out = op.clone()
+    let query: Vec<std.meta.AttrArg> = []
+    for i in 0..out.sig.params.len() {
+        let p = op.sig.params[i]
+        if named.contains(p.name) || path.contains("{${p.name}}") || path.contains("{${p.name}...}") { continue }
+        let arg = std.meta.AttrArg { key: p.name.clone(), value: .Bool { value: true } }
+        if writes && is_model(s, p.ty) {
+            out.attrs.push(std.meta.Attr { by: body_def, args: [arg] })
+        } else {
+            query.push(arg)
+        }
+    }
+    if query.len() > 0 { out.attrs.push(std.meta.Attr { by: query_def, args: query }) }
+    out
+}
+
+/// Whether `ty` is a struct or enum with data, or a list of any type: what a JSON body holds.
+priv fn is_model(s: std.meta.Schema, ty: std.meta.Ty) -> bool {
+    if ty.id >= s.types.len() { return false }
+    match s.types[ty.id] {
+        .View { elem } => is_model(s, elem),
+        .Named { def, .. } => match std.meta.def_info(s, def).shape {
+            .Struct { fields, .. } => {
+                let bounded: bool = fields.len() == 1 && fields[0].name == "value"
+                std.meta.def_info(s, def).generic_path != "std.Option" && !bounded
+            },
+            .Enum { variants, .. } => std.meta.def_info(s, def).generic_path != "std.Option" && variants.any({ v => v.fields.len() > 0 }),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+@budget(max_steps: 14000000)
+pub fn derive_service(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try { plan_service(s)? } catch {
         std.meta.Refused { field, reason } => std.meta.DerivePlan.Refuse { field, reason },
     }
 }
 
-priv fn plan_docs(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+priv fn plan_service(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
     let info = std.meta.def_info(s, s.target)
-    let std.meta.DefShape.Service { ops, .. } = info.shape else {
-        fail std.meta.Refused { field: "", reason: "`artery.Docs` is for a service with `@derive(http.Api)`" }
+    let std.meta.DefShape.Service { ops, mounts, attrs, doc } = info.shape.clone() else {
+        fail std.meta.Refused { field: "", reason: "`artery.Api` is for a service" }
     }
-    let types: Vec<Named> = []
-    for op in ops {
-        for p in op.sig.params { collect(s, p.ty, mut types) }
-        collect(s, op.sig.return_type, mut types)
+    let routed: Vec<std.meta.OpSig> = []
+    for op in ops { if op.attrs.len() > 0 { routed.push(place_params(s, op)?) } }
+    for i in 0..routed.len() {
+        if ops[i].attrs.len() == 0 {
+            fail std.meta.Refused { field: ops[i].sig.name.clone(), reason: "write the methods with no route after the routes" }
+        }
     }
-    let b = std.meta.builder(s)
+    let only = s.clone()
+    only.defs[s.target.id].shape = std.meta.DefShape.Service { ops: routed.clone(), mounts, attrs, doc }
+    let plan = http.derive_api(only)
+    if !(plan is std.meta.DerivePlan.Items { .. }) { return plan }
+    let std.meta.DerivePlan.Items { types: types_in, pats, exprs, items } = move plan else {
+        fail std.meta.Refused { field: "", reason: "`http.derive_api` wrote no items" }
+    }
+    let found: Vec<Named> = []
+    for op in routed {
+        for p in op.sig.params { collect(s, p.ty, mut found) }
+        collect(s, op.sig.return_type, mut found)
+    }
+    let b = std.meta.Builder { types: types_in, pats, exprs }
     let schema_ty = std.meta.named_ty(mut b, std.meta.declared_use(s, "artery.Schema")?)
     let out_ty = std.meta.push_ty(mut b, std.meta.TyNode.Named { def: std.meta.declared_use(s, "std.Vec")?, args: [schema_ty] })
     let make = std.meta.declared_use(s, "artery.new_schemas")?
     let push = std.meta.declared_use(s, "artery.push_schema")?
     let field_of = std.meta.declared_use(s, "artery.push_field")?
     let steps: Vec<std.meta.Step> = [std.meta.Step.Let { name: "out", ty: out_ty, value: quote { $make() } }]
-    for t in types {
+    for t in found {
         let out = std.meta.local(mut b, "out")
         let ty = t.ty
         let name = t.name.clone()
@@ -165,8 +289,35 @@ priv fn plan_docs(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Re
     }
     let tail = std.meta.local(mut b, "out")
     let body = std.meta.seq(mut b, steps, tail)
-    std.meta.DerivePlan.Items {
-        types: b.types.clone(), pats: b.pats.clone(), exprs: b.exprs.clone(),
-        items: [std.meta.Item.Fn { name: "${info.name}.schemas", params: [], return_type: out_ty, needs: [], overflow: .Default, body }],
+    // The compiler wants the per-method names of `http.Api` for each method, so a dependency gets
+    // empty ones, in the service's order.
+    let unit_ty = std.meta.push_ty(mut b, std.meta.TyNode.Unit)
+    let url_end = items.len() - routed.len()
+    for i in 0..ops.len() - routed.len() {
+        let name = ops[routed.len() + i].sig.name.clone()
+        let unit = std.meta.push_expr(mut b, std.meta.ExprNode.Lit { lit: .Unit {} })
+        let stub = std.meta.Item.Fn { name: "${info.name}.Http.Url.$name", params: [], return_type: unit_ty, needs: [], overflow: .Default, body: unit }
+        let unit = std.meta.push_expr(mut b, std.meta.ExprNode.Lit { lit: .Unit {} })
+        items.insert(url_end + i, stub) ?? ()
+        items.push(std.meta.Item.Fn { name: "${info.name}.Http.Client.$name", params: [], return_type: unit_ty, needs: [], overflow: .Default, body: unit })
     }
+    let schemas_at = items.len()
+    items.push(std.meta.Item.Fn { name: "${info.name}.schemas", params: [], return_type: out_ty, needs: [], overflow: .Default, body })
+    let contract_at: u64 = 0
+    for i in 0..items.len() {
+        if items[i] is std.meta.Item.Fn { name, .. } && name.ends_with(".Http.contract") { contract_at = i }
+    }
+    let contract = std.meta.emitted_def(contract_at)
+    let schemas = std.meta.emitted_def(schemas_at)
+    let make_info = std.meta.declared_use(s, "artery.make_info")?
+    let title = std.meta.param(mut b, 0)
+    let api_body = quote { $make_info($title, $contract(), $schemas()) }
+    let str_ty = std.meta.push_ty(mut b, std.meta.TyNode.Str)
+    let info_ty = std.meta.named_ty(mut b, std.meta.declared_use(s, "artery.Info")?)
+    items.push(std.meta.Item.Fn {
+        name: "${info.name}.api",
+        params: [std.meta.ParamSig { name: "title", ty: str_ty, convention: .Read, attrs: [], refined: .None }],
+        return_type: info_ty, needs: [], overflow: .Default, body: api_body,
+    })
+    std.meta.DerivePlan.Items { types: b.types.clone(), pats: b.pats.clone(), exprs: b.exprs.clone(), items }
 }

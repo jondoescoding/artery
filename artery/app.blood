@@ -84,6 +84,7 @@ pub layer artery.App(info: Info): http.App needs { http.App, std.sys.Clock, std.
         } else {
             http.App.handle(mut req)
         }
+        if res.status == 400 { res = validation(res) }
         if res.status == 405 && res.content_type.starts_with("text/plain") {
             res = http.Response.status_problem(405).with_header("Allow", res.header("Allow") ?? "")
         }
@@ -91,6 +92,19 @@ pub layer artery.App(info: Info): http.App needs { http.App, std.sys.Clock, std.
         if info.log { log_line(req, res.status, std.sys.Clock.now() - began) }
         res
     }
+}
+
+/// A value that breaks the contract answers 422 wherever it came from, as in FastAPI. `pkg/http`
+/// says 422 for a JSON body and 400 for a query, header, cookie or form value.
+priv fn validation(res: http.Response) -> http.Response {
+    let http.Body.Text(body) = res.body else { return res.clone() }
+    let doc = std.json.Value.parse(body) ?? return res.clone()
+    let detail = doc.get("detail") ?? return res.clone()
+    let std.json.Value.Str { value } = detail else { return res.clone() }
+    for part in ["query parameter", "form field", "required header", "required cookie", "invalid header", "invalid cookie"] {
+        if value.contains(part) { return http.problem(422, value) }
+    }
+    res.clone()
 }
 
 /// The auth reply for a matched route, unless the route is public.

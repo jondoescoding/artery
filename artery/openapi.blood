@@ -149,7 +149,7 @@ priv fn operation(ep: http.EndpointContract, info: Info, secured: bool) -> std.j
         seen.push(status.clone())
         replies.push(status, reply(e, .None))
     }
-    if ep.params.any({ p => p.location == http.ParamIn.Body || p.location == http.ParamIn.Form }) {
+    if ep.params.any({ p => p.location != http.ParamIn.Path }) {
         replies.push("422", reply("Validation error", .Some(media("application/problem+json", obj1("$$ref", text("#/components/schemas/Problem"))))))
     }
     o.push("responses", replies.finish())

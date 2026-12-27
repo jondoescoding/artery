@@ -6,7 +6,7 @@
 /// pub struct Limit { pub value: u64 = 50 }
 /// ```
 ///
-/// A value outside the limits answers 400 with the reason, and the docs show the limits. On a
+/// A value outside the limits answers 422 with the reason (404 in a path), and the docs show the limits. On a
 /// `str`, `min` and `max` count bytes.
 namespace artery
 

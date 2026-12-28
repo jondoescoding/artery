@@ -1,0 +1,137 @@
+/// Artery / Forge. Run forge.py from the studio root before rendering.
+namespace bloodshot.forge
+
+priv fn sat(x: f32) -> f32 { ui.clamp01(x) }
+priv fn snap(x: f32) -> f32 { let v = 1.0 - sat(x); 1.0 - v*v*v*v }
+priv fn kick(t: f32) -> f32 { 1.0 - snap(t / 0.39) }
+priv fn rect(x: f32,y: f32,w: f32,h: f32) -> ui.Rect { ui.Rect.new(x,y,w,h) }
+priv fn plate(mut st: bloodshot.Stage, id: u32, z: f32, x: f32, y: f32, a: f32) {
+    st.image_clipped(id,rect(480.0*(1.0-z)+x,270.0*(1.0-z)+y,960.0*z,540.0*z),st.canvas,sat(a),false)
+}
+priv fn bar(mut st: bloodshot.Stage, id: u32, x: f32, y: f32, w: f32, h: f32) {
+    if w > 0.1 && h > 0.1 { st.image(id,rect(x,y,w,h),1.0) }
+}
+/// Split one plate into independent bands during an impact.
+priv fn smash(mut st: bloodshot.Stage, id: u32, t: f32, frame: u64, a: f32) {
+    let hit = kick(t)
+    let z = 1.0+hit*0.52+0.013*t
+    if hit < 0.012 { plate(mut st,id,z,0.0,0.0,a); return }
+    for i in 0..18 {
+        let n = (i*971+frame*313+i*frame*37)%109
+        let x = (n.to_f32()-54.0)*3.1*hit
+        let y = (frame%5).to_f32()*hit*4.0
+        st.image_clipped(id,rect(480.0*(1.0-z)+x,270.0*(1.0-z)-y,960.0*z,540.0*z),
+            rect(0.0,i.to_f32()*30.0,960.0,30.0),sat(a),false)
+    }
+}
+priv fn forge(mut st: bloodshot.Stage, t: f32, f: u64) {
+    let end = sat((24.0-t)*2.1)
+    plate(mut st,25,1.0,0.0,0.0,1.0)
+    if t >= 14.5 && t < 15.0 { return }
+    plate(mut st,1,1.42,-164.0+t*13.0,92.0-t*7.0,0.69*end)
+    plate(mut st,2,1.72,250.0-t*22.0,-144.0+t*12.0,0.42*end)
+    if t < 1.6 {
+        st.image_clipped(5,st.canvas,rect(0.0,0.0,1.0+959.0*sat(t/1.26),540.0),1.0,false)
+        plate(mut st,6,1.0,0.0,0.0,snap((t-0.65)*4.0))
+        plate(mut st,3,0.68+t*0.16,0.0,0.0,0.17*t)
+    } else if t < 3.6 || t >= 20.4 {
+        let last = t >= 20.4
+        let s = if last { t-20.4 } else { t-1.6 }
+        let strike: f32 = if last { 0.86 } else { 0.72 }
+        let impact = kick(s)
+        let fade = if s < strike { 1.0 } else { 0.13+0.87*kick(s-strike) }
+        plate(mut st,3,0.98+s*0.09+impact,0.0,0.0,0.56*fade*end)
+        smash(mut st,4,s,f,fade*end)
+        if s >= strike {
+            smash(mut st,7,s-strike,f,end)
+            plate(mut st,if last { 22u32 } else { 8u32 },1.0,0.0,12.0*kick(s-strike),snap((s-strike)*3.0)*end)
+        }
+    } else if t < 4.9 {
+        smash(mut st,9,t-3.6,f,1.0)
+    } else if t < 6.9 {
+        plate(mut st,11,1.0,-220.0*kick(t-4.9),0.0,1.0)
+        if t >= 5.4 { smash(mut st,12,t-5.4,f,1.0) }
+    } else if t < 10.7 {
+        plate(mut st,13,1.0,0.0,0.0,1.0)
+        bar(mut st,24,65.0,362.0,57.76*snap((t-6.9)*3.0),17.0)
+        if t < 8.25 {
+            plate(mut st,14,1.0,0.0,62.0*kick(t-6.9)-100.0*snap((t-8.1)*6.0),sat((8.25-t)*8.0))
+        } else {
+            let s = t-8.25
+            smash(mut st,15,s,f,1.0)
+            bar(mut st,23,65.0,428.0,830.0*snap(s*1.7),17.0)
+        }
+    } else if t < 14.5 {
+        plate(mut st,16,1.0,0.0,0.0,1.0)
+        let gains = [13.25f32,14.36,13.00,16.49]
+        for i in 0..4 {
+            let s = t-10.7-0.42*i.to_f32()
+            if s < 0.0 { continue }
+            plate(mut st,17u32+i.to_u32(),1.0,155.0*kick(s),0.0,snap(s*5.0))
+            bar(mut st,23,335.0,127.0+i.to_f32()*88.5,gains[i]*22.0*snap(s*1.9),9.0)
+        }
+    } else if t < 16.5 {
+        smash(mut st,10,t-15.0,f,1.0)
+    } else {
+        plate(mut st,21,1.0,0.0,0.0,1.0)
+        let gains = [14.75f32,10.84,6.50,2.81,1.27]
+        for i in 0..5 {
+            let h = gains[i]*12.5*snap((t-16.5-i.to_f32()*0.22)*2.0)
+            bar(mut st,if i<2 { 23u32 } else { 24u32 },102.0+i.to_f32()*162.5,392.0-h,106.0,h)
+        }
+    }
+}
+
+@derive(Copy)
+pub struct Cut { pub edition: u32 }
+impl bloodshot.Painter for Cut {
+    fn draw(_film: Cut, sample: bloodshot.Sample, mut stage: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>) {
+        v.stack("press",ui.Box { w: ui.Sizing.Fill,h: ui.Sizing.Fill }) { mut _v =>
+            forge(mut stage,bloodshot.secs(sample.t_ns),sample.frame)
+        }
+    }
+}
+priv fn scene() -> bloodshot.Scene<Cut> needs { std.sys.Fs } fails { bloodshot.Error } {
+    let seq = bloodshot.Seq.new()
+    let length = bloodshot.ms(24000)
+    let cuts: Vec<u64> = []
+    let track = audio.sfx.Track.new(length,48000u32)
+    for ms in [1600u64,2320,3600,4900,5400,6900,8250,10700,14500,15000,16500,20400,21260] {
+        seq.seek(bloodshot.ms(ms))
+        let _ = seq.beat("cut-$ms")
+        cuts.push(bloodshot.ms(ms))
+        if ms == 14500 { continue }
+        let t = ms.to_f64()/1000.0
+        if ms != 15000 { track.add_anticipation_riser(t,0.38,-13.0) }
+        track.add_cinema_impact(t,0.66,-3.0)
+        for i in 0..5 {
+            track.strike(bloodshot.ms(ms+19*i),.Metal,1210.0+i.to_f64()*332.0,39.0,0.86,-0.6+i.to_f32()*0.3,0.16)
+        }
+    }
+    for t in [0.09f64,0.29,0.63,0.81,11.12,11.54,11.96,16.72,16.94,17.16,17.38] {
+        track.add_cinema_impact(t,1.14,-8.0)
+    }
+    for ms in [1600u64,8250,20400] { track.add_bronze_gong(bloodshot.ms(ms),0.32) }
+    let path = "target/forge.wav"
+    bloodshot.write_wav_i16(path,track.master_clean(-18.5,-2.5))?
+    seq.seek(length)
+    let art: Vec<bloodshot.ImageSpec> = []
+    for i in 1..26 { art.push(bloodshot.ImageSpec { slot:i.to_u32(),path:"target/plates/$i.png" }) }
+    bloodshot.Scene<Cut> {
+        title:"Artery / Forge",duration_ns:length,tl:seq.compile_timeline()?
+        spec:bloodshot.CanvasSpec.hd1080p60(),rig:Cut { edition:2u32 }
+        images:art,cuts,audio:[bloodshot.AudioClip.single(path)]
+    }
+}
+pub fn main() -> u8 {
+    provide { bloodshot.FilmHost } {
+        try {
+            let params = bloodshot.FilmParams.parse(std.os.args())?
+            params.apply_cli_overrides()?
+            match params.finish()? {
+                .Some(opts) => bloodshot.run_scene_cli(scene()?,opts)
+                .None => 0u8
+            }
+        } catch { _ => 1u8 }
+    }
+}

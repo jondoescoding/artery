@@ -4,7 +4,7 @@ set -euo pipefail
 OUT=$(realpath -m "$2"); cd "$1"
 frames() {
   while read -r shot n; do
-    last=$(find "$shot" -name '*.png' -size +0 | sort | head -1)
+    pngs=("$shot"/frame_*.png); last=${pngs[0]}
     for ((f = 1; f <= n; f++)); do p=$shot/frame_$(printf %04d "$f").png; if [ -s "$p" ]; then last=$p; else echo "missing $p" >&2; fi; cat "$last"; done
   done <<< $'shot1 252\nshot2 300\nshot3 126\nshot4 150'
 }

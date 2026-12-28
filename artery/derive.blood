@@ -30,6 +30,7 @@ pub struct Schema {
         "fn {T}.Http.Client.{op}",
         "fn {T}.schemas",
         "fn {T}.api",
+        "impl Models for {T}.Http.Routes",
     ],
     uses: [
         http.get, http.post, http.put, http.patch, http.delete, http.head, http.options, http.query, http.connect,
@@ -61,10 +62,19 @@ pub struct Schema {
         http.internal.client_recv_empty, http.internal.client_recv_text, http.internal.client_recv_bytes,
         http.internal.client_recv_json, http.internal.client_recv_with_empty, http.internal.client_recv_with_text,
         http.internal.client_recv_with_bytes, http.internal.client_recv_with_json, Schema, push_schema, push_field,
-        new_schemas, Info, make_info,
+        new_schemas, Info, make_info, Models, push_models,
     ],
 )
 pub trait Api {}
+
+/// The schemas a mounted API brings to its parent's document. The deriver writes it. For a table
+/// written by hand, `impl artery.Models for MyRoutes { fn models() -> Vec<artery.Schema> { [] } }`.
+pub trait Models { fn models() -> Vec<Schema> }
+
+/// Adds the schemas of the mounted API `R`. A name already there stays as it is.
+pub fn push_models<R: Models>(mut out: Vec<Schema>) {
+    for m in R.models() { if !out.any({ s => s.name == m.name }) { out.push(m.clone()) } }
+}
 
 pub fn new_schemas() -> Vec<Schema> { [] }
 
@@ -151,7 +161,7 @@ priv fn default_json(d: std.meta.Default) -> str {
     }
 }
 
-priv struct Named { ty: std.meta.Ty, name: str }
+priv struct Named { ty: std.meta.Ty, name: str, mounted: bool = false }
 
 /// Collects the structs and enums `ty` names, looking through generics (`Vec<Note>` gives `Note`).
 priv fn collect(s: std.meta.Schema, ty: std.meta.Ty, mut out: Vec<Named>) {
@@ -166,6 +176,10 @@ priv fn collect(s: std.meta.Schema, ty: std.meta.Ty, mut out: Vec<Named>) {
                 return
             }
             if info.path == "http.Response" || info.path == "http.Request" { return }
+            if info.path.ends_with(".Http.Routes") {
+                out.push(Named { ty, name: info.path.clone(), mounted: true })
+                return
+            }
             let named: bool = match info.shape {
                 .Struct { .. } | .Enum { .. } => true,
                 _ => false,
@@ -269,10 +283,15 @@ priv fn plan_service(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta
     let make = std.meta.declared_use(s, "artery.new_schemas")?
     let push = std.meta.declared_use(s, "artery.push_schema")?
     let field_of = std.meta.declared_use(s, "artery.push_field")?
+    let push_mounted = std.meta.declared_use(s, "artery.push_models")?
     let steps: Vec<std.meta.Step> = [std.meta.Step.Let { name: "out", ty: out_ty, value: quote { $make() } }]
     for t in found {
         let out = std.meta.local(mut b, "out")
         let ty = t.ty
+        if t.mounted {
+            steps.push(std.meta.Step.Do { expr: quote { $push_mounted::<$(ty)>(mut $out) } })
+            continue
+        }
         let name = t.name.clone()
         steps.push(std.meta.Step.Do { expr: quote { $push::<$(ty)>(mut $out, $name) } })
         let std.meta.TyNode.Named { def, .. } = s.types[ty.id] else { continue }
@@ -319,5 +338,12 @@ priv fn plan_service(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta
         params: [std.meta.ParamSig { name: "title", ty: str_ty, convention: .Read, attrs: [], refined: .None }],
         return_type: info_ty, needs: [], overflow: .Default, body: api_body,
     })
+    let models = std.meta.declared_use(s, "artery.Models")?
+    for item in items.clone() {
+        if item is std.meta.Item.Impl { self_type, .. } {
+            let mine = std.meta.emitted_def(schemas_at)
+            items.push(std.meta.Item.Impl { trait_def: models, self_type, fns: [std.meta.ImplFn { name: "models", overflow: .Default, body: quote { $mine() } }] })
+        }
+    }
     std.meta.DerivePlan.Items { types: b.types.clone(), pats: b.pats.clone(), exprs: b.exprs.clone(), items }
 }

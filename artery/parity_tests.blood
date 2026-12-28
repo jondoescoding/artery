@@ -1,0 +1,54 @@
+/// FastAPI features that need no kit code: app errors, sub-apps, middleware, startup, files.
+namespace artery
+
+struct SoldOut { left: u64 }
+impl http.Status for SoldOut { fn status(_e: SoldOut) -> u16 { 409 } }
+
+@derive(std.Json, std.JsonSchema) struct Seat { row: u64 }
+
+@derive(Api)
+service Seats {
+    @http.get(path: "/{row}") fn seat(row: u64) -> Seat fails { SoldOut } { if row == 0 { fail SoldOut { left: 0 } }; Seat { row } }
+}
+layer Seats.Live: Seats {}
+
+@derive(Api)
+service Hall {
+    @http.get(path: "/name", public: true) fn name() -> str { "main" }
+    @http.mount(path: "/halls/{hall}/seats") fn seats(hall: str, mut r: http.At<Seats.Http.Routes>) -> http.Response
+}
+layer Hall.Live: Hall {
+    fn seats(_hall: str, mut r: http.At<Seats.Http.Routes>) -> http.Response { provide { Seats.Live } { Seats.Http.handle(mut r) } }
+}
+
+/// Middleware: a layer that wraps the app.
+layer Stamp: http.App needs { http.App } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { http.App.routes(mut b)? }
+    fn handle(mut req: http.Request) -> http.Response { http.App.handle(mut req).with_header("X-Stamp", "1") }
+}
+
+test "app errors, sub-apps and middleware" {
+    let api = Info { auth: .Bearer { token: "t" }, log: false, ..Hall.api("Hall") }
+    let key = "Authorization: Bearer t\r\n"
+    provide { std.sys.Clock.Test, std.sys.Stdio.Capture, std.sys.Fs.Empty, Hall.Live, Hall.Http.App, App(api), Stamp } {
+        assert http.call(.Get, "/name").header("X-Stamp") is .Some("1")
+        assert http.call(.Get, "/halls/a/seats/3").status == 401
+        assert http.call(.Get, "/halls/a/seats/3", key).status == 200
+        assert http.call(.Get, "/halls/a/seats/0", key).status == 409
+        assert http.call(.Get, "/halls/a/seats/x", key).status == 404
+    }
+    let doc = openapi(api)
+    assert doc.contains("/halls/{hall}/seats/{row}")
+    assert doc.contains("\"schemas\":{\"Seat\"")
+}
+
+test "files are served, and no path leaves the folder" {
+    let api = Info { files: "example", log: false, ..Hall.api("Hall") }
+    provide { std.sys.Host, Hall.Live, Hall.Http.App, App(api) } {
+        assert http.call(.Get, "/package.blood").status == 200
+        assert http.call(.Get, "/nothing.txt").status == 404
+        for path in ["/../workspace.blood", "/%2e%2e/workspace.blood", "/..%2fworkspace.blood", "//etc/passwd", "/%2fetc%2fpasswd"] {
+            assert http.call(.Get, path).status != 200
+        }
+    }
+}

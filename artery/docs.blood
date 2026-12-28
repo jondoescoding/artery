@@ -83,7 +83,7 @@ const follow = (s) => s && s.$ref ? doc.components.schemas[s.$ref.split('/').pop
 const known = (s) => (s && s.$ref ? s.$ref.split('/').pop() : '')
 function kind(s) {
   if (!s) return ''
-  if (s.anyOf) return s.anyOf.map(kind).filter((k) => k !== 'null').join(' or ')
+  if (s.anyOf) return s.anyOf.map(kind).filter((k) => k && k !== 'null').join(' or ')
   if (s.type === 'array') return kind(s.items) + '[]'
   const t = follow(s)
   if (known(s) && t.properties) return known(s)

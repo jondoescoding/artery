@@ -3,3 +3,4 @@ scratch/
 *.db
 /out/
 build/
+*.mp4

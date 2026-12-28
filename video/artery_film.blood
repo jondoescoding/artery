@@ -1,0 +1,193 @@
+/// artery in 26 seconds. Each dot, tick and point is a measured number from bench/results.
+/// Stage coordinates: 960 x 540 points.
+namespace bloodshot.artery_film
+
+priv const INK: ui.Color = ui.Color.srgb(13u8, 13u8, 12u8, 1.0)
+priv const PAPER: ui.Color = ui.Color.srgb(244u8, 242u8, 234u8, 1.0)
+priv const GREY: ui.Color = ui.Color.srgb(140u8, 138u8, 130u8, 1.0)
+priv const RULE: ui.Color = ui.Color.srgb(58u8, 57u8, 53u8, 1.0)
+priv const GOLD: ui.Color = ui.Color.srgb(255u8, 205u8, 60u8, 1.0)
+priv const LEFT: f32 = 80.0
+
+// The item route: median requests per second, and artery / FastAPI in each of the 30 paired runs.
+priv const SLOW_RPS: f32 = 3575.0
+priv const FAST_RPS: f32 = 51370.0
+priv const DOT: f32 = 2000.0
+priv const RATIOS: [f32; 30] = [13.86, 14.01, 13.28, 13.71, 13.09, 13.42, 15.68, 14.9, 12.88, 13.01, 14.59, 15.14, 14.33, 15.19, 17.15, 15.27, 15.62, 14.22, 16.83, 14.42, 14.54, 14.87, 14.6, 15.05, 15.78, 15.27, 14.21, 13.1, 12.82, 11.4]
+// Gain when a route does this much work of its own.
+priv const GAINS: [f32; 5] = [14.75, 10.84, 6.50, 2.81, 1.27]
+
+priv const RACE: f32 = 3.0
+priv const RUNS: f32 = 10.0
+priv const LIMIT: f32 = 14.6
+priv const DOCS: f32 = 19.4
+priv const END: f32 = 23.6
+priv const STOP: f32 = 26.6
+
+priv fn out(u: f32) -> f32 { let w = 1.0 - ui.clamp01(u); 1.0 - w * w * w }
+/// 0 to 1 between `from` and `from + 0.45`, and back to 0 before `to`.
+priv fn shown(s: f32, from: f32, to: f32) -> f32 {
+    let a = ui.clamp01((s - from) / 0.45)
+    let b = ui.clamp01((to - s) / 0.3)
+    if a < b { a } else { b }
+}
+/// Fades the first and last tenth of a trip.
+priv fn edge(u: f32) -> f32 { let n = if u < 0.5 { u } else { 1.0 - u }; let e = ui.clamp01(n / 0.12); e * e }
+priv fn dim(c: ui.Color, a: f32) -> ui.Color { ui.Color { a: c.a * a, ..c } }
+
+priv fn box(mut v: ui.View<bloodshot.PreviewMsg>, key: str, x: f32, y: f32, w: f32, h: f32, r: f32, ink: ui.Color) {
+    let _ = bloodshot.draw_panel_spec(mut v, key, ui.Rect.new(x, y, w, h), bloodshot.PanelSpec { radius: r, fill: ink })
+}
+priv fn say(mut v: ui.View<bloodshot.PreviewMsg>, mut st: bloodshot.Stage, key: str, words: str, x: f32, y: f32, size: f32, face: u8, ink: ui.Color, a: f32) {
+    if a <= 0.01 { return }
+    bloodshot.draw_text_spec(mut v, mut st, key, words, bloodshot.TextSpec { x, y, size_pt: size, face, ink: dim(ink, a) })
+}
+/// 1234567 as 1,234,567.
+priv fn grouped(n: u64) -> str {
+    let d = "$n"
+    let s: str = ""
+    for i in 0..d.len() {
+        if i > 0 && (d.len() - i) % 3 == 0 { s.push(",") }
+        s.push(d[i..i + 1])
+    }
+    s
+}
+
+@derive(Copy)
+pub struct Film { pub gain_w: f32 }
+
+priv fn lane(mut v: ui.View<bloodshot.PreviewMsg>, mut st: bloodshot.Stage, key: str, name: str, y: f32, rps: f32, ink: ui.Color, s: f32, a: f32) {
+    let x0: f32 = 250.0
+    let x1: f32 = 700.0
+    let trip: f32 = 1.1
+    say(mut v, mut st, "$key-n", name, LEFT, y - 17.0, 26.0, ui.FACE_SEMIBOLD, ink, a)
+    box(mut v, "$key-l", x0, y - 1.0, x1 - x0, 2.0, 0.0, dim(RULE, a))
+    let rate = rps / DOT
+    let since = s - RACE - 0.7
+    let born: f32 = if since > 0.0 { (since * rate).floor() + 1.0 } else { 0.0 }
+    let done: f32 = if since > trip { ((since - trip) * rate).floor() + 1.0 } else { 0.0 }
+    let k = done
+    while k < born {
+        let u = (since - k / rate) / trip
+        if u >= 0.0 && u < 1.0 { box(mut v, "dot-$key-${k.to_u64()}", x0 + (x1 - x0) * u - 5.0, y - 5.0, 10.0, 10.0, 5.0, dim(ink, a * edge(u))) }
+        k += 1.0
+    }
+    say(mut v, mut st, "$key-c", grouped((done * DOT).to_u64()), x1 + 24.0, y - 19.0, 30.0, ui.FACE_SEMIBOLD, ink, a)
+}
+
+impl bloodshot.Painter for Film {
+    fn draw(film: Film, sample: bloodshot.Sample, mut stage: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>) {
+        let s = bloodshot.secs(sample.t_ns)
+        let root_st = v.style(ui.Style { bg: .Some(INK) })
+        v.stack("root", ui.Box { style: root_st, w: ui.Sizing.Fill, h: ui.Sizing.Fill }) { mut v =>
+            // One request goes in, one answer comes out.
+            if s < RACE {
+                let a = shown(s, 0.0, RACE)
+                say(mut v, mut stage, "t1", "artery", LEFT, 150.0, 96.0, ui.FACE_SEMIBOLD, PAPER, a)
+                say(mut v, mut stage, "t2", "FastAPI's features, written in Blood", LEFT, 286.0, 26.0, ui.FACE_REGULAR, GREY, shown(s, 0.35, RACE))
+                box(mut v, "vein", LEFT, 389.0, 800.0 * out((s - 0.2) / 0.8), 2.0, 0.0, dim(RULE, a))
+                let u = ui.clamp01((s - 0.8) / 1.0)
+                if s > 0.8 { box(mut v, "cell", LEFT + 786.0 * u * u * (3.0 - 2.0 * u), 383.0, 14.0, 14.0, 7.0, dim(GOLD, a * ui.clamp01((s - 0.8) / 0.2))) }
+            }
+            // Both servers on one core, at their measured rates.
+            if s >= RACE && s < RUNS {
+                let a = shown(s, RACE, RUNS)
+                say(mut v, mut stage, "r1", "Same API, one processor core each", LEFT, 72.0, 38.0, ui.FACE_SEMIBOLD, PAPER, a)
+                lane(mut v, mut stage, "f", "FastAPI", 220.0, SLOW_RPS, PAPER, s, a)
+                lane(mut v, mut stage, "a", "artery", 320.0, FAST_RPS, GOLD, s, a)
+                say(mut v, mut stage, "r2", "Requests answered. One dot is 2,000 requests, at the measured speed.", LEFT, 442.0, 20.0, ui.FACE_REGULAR, GREY, shown(s, RACE + 0.3, RUNS))
+            }
+            // Thirty paired runs, all over the line.
+            if s >= RUNS && s < LIMIT {
+                let a = shown(s, RUNS, LIMIT)
+                say(mut v, mut stage, "g1", "14.4 times the requests", LEFT, 60.0, 56.0, ui.FACE_SEMIBOLD, GOLD, a)
+                say(mut v, mut stage, "g2", "Reading one item. Above 10 times in 30 of 30 runs", LEFT, 132.0, 24.0, ui.FACE_REGULAR, PAPER, a)
+                let base: f32 = 470.0
+                let unit: f32 = 15.0
+                box(mut v, "zero", LEFT, base, 800.0, 2.0, 0.0, dim(RULE, a))
+                box(mut v, "ten", LEFT, base - 10.0 * unit - 1.0, 800.0 * out((s - RUNS - 0.2) / 0.6), 2.0, 0.0, dim(PAPER, a))
+                say(mut v, mut stage, "g3", "10x", LEFT, base - 10.0 * unit + 6.0, 20.0, ui.FACE_SEMIBOLD, PAPER, a)
+                for i in 0..30 {
+                    let at = RUNS + 0.8 + 0.055 * i.to_f32()
+                    if s < at { continue }
+                    let fall = 1.0 - out((s - at) / 0.35)
+                    box(mut v, "p$i", LEFT + 70.0 + 24.5 * i.to_f32(), base - RATIOS[i] * unit - 6.0 - 40.0 * fall, 12.0, 12.0, 6.0, dim(GOLD, a * (1.0 - fall)))
+                }
+            }
+            // The limit: work that no framework can speed up.
+            if s >= LIMIT && s < DOCS {
+                let a = shown(s, LIMIT, DOCS)
+                say(mut v, mut stage, "m1", "Slow work stays slow", LEFT, 60.0, 56.0, ui.FACE_SEMIBOLD, PAPER, a)
+                say(mut v, mut stage, "m2", "Gain, by how long your own code runs in each request", LEFT, 132.0, 24.0, ui.FACE_REGULAR, GREY, a)
+                let base: f32 = 440.0
+                let unit: f32 = 14.0
+                box(mut v, "zero2", LEFT, base, 800.0, 2.0, 0.0, dim(RULE, a))
+                let times = ["none", "5 µs", "20 µs", "100 µs", "1 ms"]
+                let gains = ["14.7x", "10.8x", "6.5x", "2.8x", "1.3x"]
+                for i in 0..5 {
+                    let x = LEFT + 165.0 * i.to_f32()
+                    let g = out((s - LIMIT - 0.5 - 0.22 * i.to_f32()) / 0.6)
+                    let h = GAINS[i] * unit * g
+                    let ink = if GAINS[i] >= 10.0 { GOLD } else { GREY }
+                    if h > 1.0 { box(mut v, "b$i", x, base - h, 120.0, h, 0.0, dim(ink, a * ui.clamp01(g * 2.0))) }
+                    say(mut v, mut stage, "bt$i", times[i], x, base + 14.0, 20.0, ui.FACE_REGULAR, PAPER, a)
+                    say(mut v, mut stage, "bg$i", gains[i], x, base - h - 34.0, 24.0, ui.FACE_SEMIBOLD, ink, a * g)
+                }
+            }
+            // The docs page.
+            if s >= DOCS && s < END {
+                let a = shown(s, DOCS, END)
+                say(mut v, mut stage, "d1", "The docs page writes itself", LEFT, 40.0, 38.0, ui.FACE_SEMIBOLD, PAPER, a)
+                stage.image(1u32, ui.Rect.new(LEFT, 98.0, 755.0, 434.0), a)
+            }
+            if s >= END {
+                let a = ui.clamp01((s - END) / 0.45)
+                say(mut v, mut stage, "e1", "artery", LEFT, 150.0, 96.0, ui.FACE_SEMIBOLD, PAPER, a)
+                say(mut v, mut stage, "e2", "github.com/jondoescoding/artery", LEFT, 286.0, 26.0, ui.FACE_REGULAR, GOLD, a)
+                box(mut v, "vein2", LEFT, 389.0, 800.0 * out((s - END) / 0.8), 2.0, 0.0, dim(RULE, a))
+            }
+        }
+    }
+}
+
+priv fn at(s: f32) -> u64 { bloodshot.sec(s.to_f64()) }
+
+priv fn build_scene(path: str) -> bloodshot.Scene<Film> needs { std.sys.Fs, bloodshot.TextHost } fails { bloodshot.Error } {
+    let seq = bloodshot.Seq.new()
+    for (name, s) in [("Title", 0.0f32), ("Race", RACE), ("Runs", RUNS), ("Limit", LIMIT), ("Docs", DOCS), ("End", END)] {
+        seq.seek(at(s))
+        let _ = seq.beat(name)
+    }
+    seq.seek(at(STOP))
+    let track = audio.sfx.Track.new(at(STOP), 48000u32)
+    track.add_harmonic_tick(1.8, 660.0, 0.3, -12.0)
+    for i in 0..30 { track.add_harmonic_tick((RUNS + 0.8 + 0.055 * i.to_f32() + 0.12).to_f64(), 440.0 + 22.0 * RATIOS[i].to_f64(), -0.5 + i.to_f32() / 30.0, -22.0) }
+    for i in 0..5 { track.add_harmonic_tick((LIMIT + 0.9 + 0.22 * i.to_f32()).to_f64(), 660.0 - 90.0 * i.to_f64(), 0.0, -16.0) }
+    for s in [RACE, DOCS, END] { track.add_harmonic_tick((s + 0.1).to_f64(), 330.0, 0.0, -14.0) }
+    bloodshot.write_wav_i16(path, track.master_clean(-21.5, -2.5))?
+    bloodshot.Scene<Film> {
+        title: "artery", duration_ns: at(STOP), tl: seq.compile_timeline()?
+        spec: bloodshot.CanvasSpec.hd1080p60()
+        rig: Film { gain_w: 0.0 }
+        auto_glide: true, audio: [bloodshot.AudioClip.single(path)]
+        images: [bloodshot.ImageSpec { slot: 1u32, path: "target/artery-docs.png" }]
+        cuts: [at(RACE), at(RUNS), at(LIMIT), at(DOCS), at(END)]
+    }
+}
+
+pub fn artery_film_scene() -> bloodshot.Scene<Film> needs { std.sys.Fs, bloodshot.TextHost } fails { bloodshot.Error } {
+    build_scene("target/artery_film.wav")?
+}
+
+pub fn main() -> u8 {
+    provide { bloodshot.FilmHost } {
+        try {
+            let params = bloodshot.FilmParams.parse(std.os.args())?
+            params.apply_cli_overrides()?
+            match params.finish()? {
+                .Some(opts) => bloodshot.run_scene_cli(artery_film_scene()?, opts)
+                .None => 0u8
+            }
+        } catch { _ => 1u8 }
+    }
+}

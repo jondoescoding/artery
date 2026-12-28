@@ -1,0 +1,142 @@
+/// The final cut. Baku renders the footage; type.py draws the type; score.py makes the ward and the heart.
+/// Every cut lands on the monitor: beats fall at 0.222 s + 0.6 s * k.
+namespace bloodshot.ward
+
+priv fn sat(x: f32) -> f32 { ui.clamp01(x) }
+priv fn out(x: f32) -> f32 { let n = 1.0 - sat(x); 1.0 - n * n * n * n }
+priv fn phase(x: f32) -> f32 { x - x.floor() }
+priv fn sin(x: f32) -> f32 { std.f32.sin(x) }
+priv fn within(t: f32, a: f32, b: f32) -> bool { t >= a && t < b }
+
+/// A full-frame drawing, scaled about the centre and moved.
+priv fn art(mut st: bloodshot.Stage, id: u32, z: f32, dx: f32, dy: f32, a: f32) {
+    st.image_clipped(id, ui.Rect.new(480.0 * (1.0 - z) + dx, 270.0 * (1.0 - z) + dy, 960.0 * z, 540.0 * z), st.canvas, sat(a), false)
+}
+priv fn film(mut st: bloodshot.Stage, plate: bloodshot.VideoPlate, at: f32, z: f32) {
+    let ns = ((at + 0.006).to_f64() * 1000000000.0).to_u64()
+    st.video_clipped(plate, ns, ui.Rect.new(480.0 * (1.0 - z), 270.0 * (1.0 - z), 960.0 * z, 540.0 * z), st.canvas, 1.0, false)
+}
+/// A plate lands: it tears into bands, snaps together, then keeps creeping forward.
+priv fn slam(mut st: bloodshot.Stage, id: u32, s: f32, pulse: f32, from: f32) {
+    if s < 0.0 { return }
+    let shock = 1.0 - out(s / 0.36)
+    let z = 1.0 + shock * from + 0.012 * s + 0.010 * pulse
+    if shock < 0.01 { art(mut st, id, z, 0.0, 0.0, 1.0); return }
+    for i in 0..12 {
+        let slip = shock * 120.0 * sin(i.to_f32() * 4.1 + s * 90.0)
+        st.image_clipped(id, ui.Rect.new(480.0 * (1.0 - z) + slip, 270.0 * (1.0 - z), 960.0 * z, 540.0 * z),
+            ui.Rect.new(0.0, i.to_f32() * 45.0, 960.0, 45.0), 1.0, false)
+    }
+}
+/// The monitor trace is swept once per eight beats and leaves the old trace dim behind it.
+priv fn ecg(mut st: bloodshot.Stage, id: u32, t: f32, a: f32) {
+    let head = 960.0 * phase((t - 0.222) / 4.8 + 0.037)
+    st.image_clipped(id, st.canvas, ui.Rect.new(0.0, 470.0, 960.0, 70.0), 0.18 * a, false)
+    if head > 1.0 { st.image_clipped(id, st.canvas, ui.Rect.new(0.0, 470.0, head, 70.0), a, false) }
+}
+priv fn shot(mut st: bloodshot.Stage, plate: bloodshot.VideoPlate, t: f32) {
+    let beat = phase((t - 0.222) / 0.6)
+    let pulse:f32 = if t < 0.222 { 0.0 } else { 1.0 - out(beat * 2.2) }
+    if t < 8.4 {
+        film(mut st, plate, t, 1.0 + 0.004 * pulse)
+        art(mut st, 1, 1.0, 0.0, 0.0, sat(t * 3.0) * sat((7.4 - t) * 4.0) * (0.75 + 0.25 * pulse))
+        art(mut st, 17, 1.0, 0.0, 0.0, 0.9 * sat((t - 8.27) / 0.13))
+        ecg(mut st, 2, t, sat((8.0 - t) * 3.0))
+    } else if t < 15.222 {
+        film(mut st, plate, t, (if t >= 9.822 { 1.45f32 } else { 1.0f32 }) + 0.014 * pulse)
+        art(mut st, 17, 1.0, 0.0, 0.0, 0.9 * (1.0 - out((t - 8.4) / 0.4)))
+        // A red wash keeps the letters legible where the vessel is dark.
+        if within(t, 9.822, 11.622) || within(t, 12.822, 14.022) { art(mut st, 17, 1.0, 0.0, 0.0, 0.50) }
+        if within(t, 9.822, 11.622) {
+            slam(mut st, 4, t - 9.822, pulse, 1.9)
+            art(mut st, 5, 1.0, 0.0, 14.0 * (1.0 - out((t - 10.422) * 3.0)), (t - 10.422) * 6.0)
+        }
+        if within(t, 11.622, 12.822) { slam(mut st, 6, t - 11.622, pulse, 0.8) }
+        if within(t, 12.822, 14.022) { slam(mut st, 7, t - 12.822, pulse, 0.8) }
+        if within(t, 14.022, 15.222) { slam(mut st, 8, t - 14.022, pulse, 0.5) }
+        ecg(mut st, if within(t, 11.622, 12.822) { 3u32 } else { 2u32 }, t, if t >= 14.022 { 0.0 } else { 1.0 })
+    } else if t < 19.422 {
+        let s = t - 15.222
+        film(mut st, plate, 18.4 + s, 1.0 + 0.01 * pulse)
+        art(mut st, 9, 1.0, 0.0, 0.0, s * 5.0)
+        art(mut st, 11, 1.0, 0.0, 0.0, (s - 0.5) * 4.0)
+        if t >= 17.022 { slam(mut st, 10, t - 17.022, pulse, 2.2) }
+        art(mut st, 18, 1.0, 0.0, 0.0, 0.8 * (1.0 - out(s / 0.25)))
+    } else if t < 21.822 {
+        let s = t - 19.422
+        art(mut st, 12, 1.0, 0.0, 0.0, 1.0)
+        let gains: [f32; 4] = [13.25, 14.36, 13.0, 16.49]
+        for i in 0..4 {
+            let r = s - 0.12 - 0.3 * i.to_f32()
+            if r <= 0.0 { continue }
+            let w = 380.0 * gains[i] / 16.49 * out(r * 1.7)
+            let y = 131.0 + 93.0 * i.to_f32()
+            art(mut st, 13u32 + i.to_u32(), 1.0, 90.0 * (1.0 - out(r * 3.0)), 0.0, r * 7.0)
+            st.image_clipped(17, st.canvas, ui.Rect.new(262.0, y - 21.0, w, 42.0), 1.0, false)
+            st.image_clipped(19, st.canvas, ui.Rect.new(262.0, y - 21.0, 380.0 / 16.49, 42.0), sat(r * 9.0), false)
+        }
+        ecg(mut st, 3, t, 0.9)
+    } else if t < 26.822 {
+        let s = t - 21.822
+        film(mut st, plate, 22.6 + s, 1.0 + 0.008 * pulse)
+        art(mut st, 17, 1.0, 0.0, 0.0, 0.85 * (1.0 - out(s / 0.4)))
+        art(mut st, 20, 1.0, 0.0, 20.0 * (1.0 - out((s - 2.4) * 2.4)), (s - 2.4) * 5.0)
+        art(mut st, 21, 1.0, 0.0, 20.0 * (1.0 - out((s - 3.0) * 2.4)), (s - 3.0) * 5.0)
+    } else {
+        let s = t - 26.822
+        film(mut st, plate, 14.0 + s, 1.45 + 0.03 * pulse)
+        art(mut st, 17, 1.0, 0.0, 0.0, 0.46 + 0.22 * pulse)
+        slam(mut st, 4, s, pulse, 2.4)
+        art(mut st, 22, 1.0, 0.0, 12.0 * (1.0 - out((s - 0.6) * 3.0)), (s - 0.6) * 5.0)
+        ecg(mut st, 2, t, 1.0)
+        art(mut st, 19, 1.0, 0.0, 0.0, (s - 3.24) / 0.16)
+    }
+}
+@derive(Copy)
+pub struct Ward { pub plate: bloodshot.VideoPlate }
+impl bloodshot.Painter for Ward {
+    fn draw(film: Ward, sample: bloodshot.Sample, mut stage: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>) {
+        v.stack("ward", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill }) { mut _v => shot(mut stage, film.plate, bloodshot.secs(sample.t_ns)) }
+    }
+}
+priv fn scene(plate: bloodshot.VideoPlate) -> bloodshot.Scene<Ward> needs { std.sys.Fs } fails { bloodshot.Error } {
+    let seq = bloodshot.Seq.new()
+    let len = bloodshot.ms(30222)
+    let track = audio.sfx.Track.new(len, 48000u32)
+    let cuts: Vec<u64> = []
+    for n in [8400u64, 9822, 11622, 12822, 14022, 15222, 19422, 21822, 26822] {
+        seq.seek(bloodshot.ms(n))
+        let _ = seq.beat("cut-$n")
+        cuts.push(bloodshot.ms(n))
+        let at = n.to_f64() / 1000.0
+        track.add_cinema_impact(at, 0.9, -5.0)
+    }
+    for n in [8.4f64, 9.822, 15.222, 21.822, 26.822] { track.add_anticipation_riser(n, 0.9, -13.0) }
+    track.add_cinema_impact(17.022, 1.4, -3.0)
+    let fx = "target/ward-fx.wav"
+    bloodshot.write_wav_i16(fx, track.master_clean(-20.0, -4.0))?
+    seq.seek(len)
+    let images: Vec<bloodshot.ImageSpec> = []
+    for i in 1..23 { images.push(bloodshot.ImageSpec { slot: i.to_u32(), path: "target/kit/$i.png" }) }
+    bloodshot.Scene<Ward> {
+        title: "Artery / Ward", duration_ns: len, tl: seq.compile_timeline()?
+        spec: bloodshot.CanvasSpec.hd1080p60(), rig: Ward { plate }
+        images, cuts, audio: [bloodshot.AudioClip.single(fx)]
+    }
+}
+pub fn main() -> u8 {
+    provide { bloodshot.FilmHost } {
+        try {
+            let params = bloodshot.FilmParams.parse(std.os.args())?
+            params.apply_cli_overrides()?
+            match params.finish()? {
+                .Some(opts) => {
+                    let source = bloodshot.VideoSource.open("target/kit/footage.mp4")?
+                    defer source.close()
+                    bloodshot.run_scene_cli(scene(source.plate())?, opts)
+                }
+                .None => 0u8
+            }
+        } catch { _ => 1u8 }
+    }
+}

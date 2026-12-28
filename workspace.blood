@@ -1,5 +1,5 @@
 Workspace {
-    members: ["artery", "example", "bench/artery"]
+    members: ["artery", "example", "bench/artery", "bench/bound/artery"]
     grants: [
         Grant { via: ["http", "schedule"], caps: [.Clock] }
         Grant { via: ["http", "tls"], caps: [.Fs] }

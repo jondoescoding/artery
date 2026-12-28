@@ -2,14 +2,23 @@
 /// FastAPI `websocket` function does.
 namespace artery
 
-/// The app's WebSocket routes.
-pub shareable service Sockets {
+/// The app's long-lived connections: WebSockets and event streams.
+pub shareable service Sockets default Sockets.None {
     /// The path patterns that answer a WebSocket.
     fn paths() -> Vec<str>
     /// Whether `req` may connect. A refused one gets 403.
     fn allow(_req: http.Request) -> bool { true }
-    /// Runs one connection. It closes when this returns. `target` is the request's path and query.
+    /// The path patterns that answer a server-sent event stream. The stream gets each frame that
+    /// `http.SseHub.publish(path, frame)` sends to the request's path.
+    fn events() -> Vec<str> { [] }
+    /// Runs one WebSocket. It closes when this returns. `target` is the request's path and query.
     fn connected(mut socket: Socket, target: str)
+}
+
+/// No long-lived connections.
+pub layer Sockets.None: Sockets {
+    fn paths() -> Vec<str> { [] }
+    fn connected(mut _socket: Socket, _target: str) {}
 }
 
 /// An open WebSocket.
@@ -87,19 +96,35 @@ pub fn Socket.finish(mut s: Socket, code: u16) needs { std.sys.Net } {
 priv linear struct Waiting { conn: http.DetachedConn, target: str }
 
 priv const SOCKET_ID: u32 = 4_100_000_000
+priv const EVENTS_ID: u32 = 4_200_000_000
 
 /// Lifts the app to an exchange that also answers the handshakes of `Sockets.paths()`.
-priv layer WithSockets(queue: std.sync.Channel<Waiting>): http.Exchange needs { http.App, Sockets } {
+priv layer WithSockets(queue: std.sync.Channel<Waiting>, info: Info): http.Exchange needs { http.App, Sockets, http.SseHub } {
     let targets: std.sync.Shared<std.sync.Mutex<std.Map<u64, str>>> = std.sync.Shared.new_mutex<std.Map<u64, str>>(std.Map.new())
+
+    let open: Vec<str> = open_routes(info)
+
+    // `artery.App` never sees a worker's request, so its auth runs here, before the body is read.
+    fn check_head(meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
+        if meta.body_plan is .Worker { .. } && refused(req, info.auth, open) is .Some(answer) { return .Reply(answer) }
+        .Proceed
+    }
 
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         http.App.routes(mut b)?
         let id: u32 = SOCKET_ID
         for p in Sockets.paths() { b.add(.Get, p, id)?; id += 1 }
+        let id: u32 = EVENTS_ID
+        for p in Sockets.events() { b.add_stream(.Get, p, id)?; id += 1 }
     }
 
     fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
         if req.route_id < SOCKET_ID || req.route_id == http.NO_ROUTE { return .Reply(http.App.handle(mut req)) }
+        if req.route_id >= EVENTS_ID {
+            if !Sockets.allow(req) { return .Reply(http.Response.status_problem(403)) }
+            if !http.SseHub.subscribe(meta.conn_id, std.text.from_utf8_lossy(req.path())) { return .Reply(http.Response.status_problem(503)) }
+            return .Sse { head: http.ResponseHead.sse() }
+        }
         let key = http.websocket_accept_key(req.header("Sec-WebSocket-Key") ?? "")
         let asks: bool = std.text.eq_ignore_ascii_case(req.header("Upgrade") ?? "", "websocket")
         if !asks || key.len() == 0 || (req.header("Sec-WebSocket-Version") ?? "") != "13" {
@@ -136,21 +161,27 @@ priv layer StopOnSignal(signals: std.sys.SignalWatcher): http.Ticker needs { std
     }
 }
 
-/// `artery.serve` for an app that also has `Sockets`. It serves up to
-/// [[MAX_SOCKETS]] connections at once.
-pub fn serve_sockets(port: u16, options: http.ServeOptions = http.ServeOptions { addr: http.ANY_ADDR, tick_ms: .Some(200) })
-    needs { http.App, Sockets, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.tasks.Tasks } fails { std.sys.IoError, http.RouteConflict } {
+/// `artery.serve` for an app with `Sockets`, or with routes marked `body_plan: .Worker`. It serves
+/// up to [[MAX_SOCKETS]] WebSockets at once and runs up to `workers` slow routes at once, so a slow
+/// call holds up nobody else, as a plain `def` route does in FastAPI. The provided
+/// `http.WorkerHandler` answers those with [[on_worker]].
+pub fn serve_all(port: u16, info: Info, workers: u64 = 8, options: http.ServeOptions = http.ServeOptions { addr: http.ANY_ADDR, tick_ms: .Some(200) })
+    needs { http.App, http.SseHub, http.WorkerHandler, Sockets, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.tasks.Tasks }
+    fails { std.sys.IoError, http.RouteConflict, http.WorkerLimitExceeded } {
     let listener = http.listen_reuseport_on(options.addr, port)?
     defer { std.sys.Net.close(move listener) ?? () }
-    let signals = std.sys.Signals.open([.Int, .Term])?
+    let signals = hold_signals()?
     defer signals.close() ?? ()
     let queue: std.sync.Channel<Waiting> = std.sync.Channel.unbounded<Waiting>()
     defer std.sync.Channel.close_drain(move queue) { move w => w.drop() }
+    let pool = http.WorkerPool.new(http.WorkerConfig { offload: http.OffloadOptions { max_in_flight: 1024 }, workers })?
+    defer http.WorkerPool.release(move pool)
     scope {
         let token = std.tasks.scope_token()
         let accept = fork { accept_all(queue) }
-        defer { token.cancel(); std.tasks.Task.join_ok(move accept) }
-        provide { http.SseHub.None, http.WorkerLane.None, http.PipeLane.None, WithSockets(queue), StopOnSignal(signals) } { http.serve_exchange_on(listener, options)? }
+        let slow = fork { pool.run() }
+        defer { token.cancel(); pool.close(); std.tasks.Task.join_ok(move accept); std.tasks.Task.join_ok(move slow) }
+        provide { http.WorkerLane.FromPool(pool), http.PipeLane.None, WithSockets(queue, info), StopOnSignal(signals) } { http.serve_exchange_on(listener, options)? }
     }
 }
 
@@ -166,7 +197,7 @@ priv fn accept_all(queue: std.sync.Channel<Waiting>) needs { Sockets, std.sys.Ne
     })
 }
 
-priv fn Waiting.drop(move w: Waiting) needs { std.sys.Net } {
+fn Waiting.drop(move w: Waiting) needs { std.sys.Net } {
     let Waiting { conn, .. } = w
     let (fd, _rx) = conn.into_fd()
     std.sys.Net.close_quiet(move fd)

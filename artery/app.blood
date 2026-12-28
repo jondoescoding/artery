@@ -54,8 +54,29 @@ priv fn prepare(info: Info) -> Ready {
     Ready {
         spec: artery.openapi(info),
         page: artery.docs_page(info.title, info.openapi),
-        open: ["${http.method_name(ep.method)} ${ep.path}" for ep in info.contract.endpoints if ep.is_public],
+        open: open_routes(info),
     }
+}
+
+/// The routes that need no auth, as `METHOD /pattern`.
+priv fn open_routes(info: Info) -> Vec<str> { ["${http.method_name(ep.method)} ${ep.path}" for ep in info.contract.endpoints if ep.is_public] }
+
+/// Answers a `body_plan: .Worker` request with the kit's error shapes, CORS and log. Write it in the
+/// app's `http.WorkerHandler`: `.Reply(artery.on_worker(info, mut req, { mut r => provide { Notes.Http.App } { http.App.handle(mut r) } }))`.
+pub fn on_worker(info: Info, mut req: http.Request, route: |mut http.Request| -> http.Response) -> http.Response needs { std.sys.Clock, std.sys.Stdio } {
+    let began: u64 = if info.log { std.sys.Clock.now() } else { 0 }
+    finish(info, req, route(mut req), began)
+}
+
+/// The last steps of every reply: error shapes, CORS, log.
+priv fn finish(info: Info, req: http.Request, move res: http.Response, began: u64) -> http.Response needs { std.sys.Clock, std.sys.Stdio } {
+    if res.status == 400 { res = validation(res) }
+    if res.status == 405 && res.content_type.starts_with("text/plain") {
+        res = http.Response.status_problem(405).with_header("Allow", res.header("Allow") ?? "")
+    }
+    if info.cors.allow_origins.len() > 0 { req.apply_cors(mut res, info.cors) }
+    if info.log { log_line(req, res.status, std.sys.Clock.now() - began) }
+    res
 }
 
 /// Wraps the app inside it. Order of work: CORS preflight, docs, auth, the route, files, CORS, log.
@@ -84,13 +105,7 @@ pub layer artery.App(info: Info): http.App needs { http.App, std.sys.Clock, std.
         } else {
             http.App.handle(mut req)
         }
-        if res.status == 400 { res = validation(res) }
-        if res.status == 405 && res.content_type.starts_with("text/plain") {
-            res = http.Response.status_problem(405).with_header("Allow", res.header("Allow") ?? "")
-        }
-        if info.cors.allow_origins.len() > 0 { req.apply_cors(mut res, info.cors) }
-        if info.log { log_line(req, res.status, std.sys.Clock.now() - began) }
-        res
+        finish(info, req, res, began)
     }
 }
 

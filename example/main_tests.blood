@@ -16,5 +16,10 @@ test "notes: add, read, find and refuse" {
         assert http.call(.Get, "/notes/1").status == 200
         assert http.call(.Get, "/notes/2").status == 404
         assert made.try_recv() is .Ok(_)
+        let form = "Content-Type: application/x-www-form-urlencoded\r\n"
+        let hello = http.call(.Post, "/login", form, "name=Ada%20L")
+        assert hello.status == 200 && (hello.header("Set-Cookie") ?? "").starts_with("name=Ada%20L; ")
+        assert http.call(.Post, "/login", form, "x=1").status == 422
+        assert http.call(.Get, "/me", "Cookie: name=Ada\r\n").body is .Text("Ada")
     }
 }

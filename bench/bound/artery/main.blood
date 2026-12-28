@@ -1,0 +1,18 @@
+/// Work that no framework can speed up: a busy wait of `us` microseconds.
+namespace bound
+
+@derive(artery.Api)
+service Bound {
+    @http.get(path: "/work/{us}")
+    fn work(us: u64) -> u64 {
+        let end = std.perf.now_ns() + us * 1000
+        while std.perf.now_ns() < end {}
+        us
+    }
+}
+layer Bound.Live: Bound {}
+
+pub fn main() fails { std.sys.IoError, http.RouteConflict } {
+    let api = artery.Info { log: false, ..Bound.api("Bound") }
+    provide { std.sys.Host, Bound.Live, Bound.Http.App, artery.App(api) } { artery.serve(8000)? }
+}

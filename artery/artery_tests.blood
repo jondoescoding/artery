@@ -92,3 +92,22 @@ test "a damaged multipart body is refused, never a trap" {
         assert refuses(body)
     }
 }
+
+@derive(Api)
+shareable service Slowly {
+    @http.get(path: "/slow", body_plan: .Worker)
+    fn slow() -> str
+}
+layer Slowly.Live: Slowly { fn slow() -> str { "done" } }
+
+test "a worker route needs the token too" {
+    let api = Info { auth: .Bearer { token: "s3cret" }, log: false, ..Slowly.api("Slow") }
+    provide { std.sys.Host } {
+        let queue: std.sync.Channel<Waiting> = std.sync.Channel.unbounded<Waiting>()
+        defer std.sync.Channel.close_drain(move queue) { move w => Waiting.drop(move w) }
+        provide { Sockets.None, http.SseHub.None, Slowly.Live, Slowly.Http.App, App(api), WithSockets(queue, api) } {
+            assert http.call_exchange(http.TestReq.get("/slow")).status == 401
+            assert http.call_exchange(http.TestReq.get("/slow").header("Authorization", "Bearer s3cret")).status == 200
+        }
+    }
+}

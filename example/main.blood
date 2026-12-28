@@ -20,10 +20,13 @@ pub struct Search {
     pub limit: Limit = Limit(50),
 }
 
+@derive(http.Query, std.Json, std.JsonSchema)
+pub struct Login { pub name: str }
+
 @derive(artery.Param) @artery.Param(min: 1, max: 100) pub struct Page { pub value: u64 }
 
 @derive(artery.Api)
-pub service Notes {
+pub shareable service Notes {
     /// List notes
     @http.get(path: "/notes", public: true)
     fn list(page: Option<Page>, q: Option<str>) -> Vec<Note>
@@ -40,6 +43,20 @@ pub service Notes {
     @http.post(path: "/notes/search")
     fn search(search: Search) -> Vec<Note>
 
+    /// Sign in with a form
+    @http.post(path: "/login", public: true)
+    @http.form(who)
+    fn login(who: Login) -> http.With<str>
+
+    /// Read the sign-in cookie
+    @http.get(path: "/me", public: true)
+    @http.cookies(name: "name")
+    fn me(name: Option<str>) -> str
+
+    /// A slow call that runs on a worker
+    @http.get(path: "/slow", public: true, body_plan: .Worker)
+    fn slow() -> str
+
     /// Upload files as notes
     @http.post(path: "/notes/upload", status: 201)
     @http.request(req)
@@ -47,7 +64,7 @@ pub service Notes {
 }
 
 /// Notes in memory. `made` gets each new note, for work that runs after the reply.
-pub layer Notes.Memory(made: std.sync.Channel<Note>): Notes {
+pub layer Notes.Memory(made: std.sync.Channel<Note>): Notes needs { std.sys.Clock } {
     let notes: std.sync.Shared<std.sync.Mutex<Vec<Note>>> = std.sync.Shared.new_mutex<Vec<Note>>([])
 
     fn list(page: Option<Page>, q: Option<str>) -> Vec<Note> {
@@ -62,6 +79,13 @@ pub layer Notes.Memory(made: std.sync.Channel<Note>): Notes {
     fn search(search: Search) -> Vec<Note> {
         std.sync.Shared.with_mutex(notes, { ns => [n.clone() for n in ns if n.id <= search.limit && n.text.contains(search.text)] })
     }
+    fn login(who: Login) -> http.With<str> {
+        let value = ""
+        std.url.encode_component(mut value, who.name)
+        http.With.ok("hello ${who.name}").with_header("Set-Cookie", http.Cookie.format("name", value, http.CookieOptions {}) ?? "")
+    }
+    fn me(name: Option<str>) -> str { (name ?? "nobody").clone() }
+    fn slow() -> str { std.sys.Clock.sleep(std.time.millis(300)); "done" }
     fn upload(req: http.Request) -> Vec<Note> fails { http.Answered } {
         [keep(notes, made, p.text()) for p in artery.parts(req)?]
     }
@@ -80,8 +104,15 @@ priv fn keep(notes: std.sync.Shared<std.sync.Mutex<Vec<Note>>>, made: std.sync.C
 /// Answers each message with the same words.
 pub layer Echo: artery.Sockets needs { std.sys.Net } {
     fn paths() -> Vec<str> { ["/echo"] }
+    fn events() -> Vec<str> { ["/events"] }
     fn connected(mut socket: artery.Socket, _target: str) {
         while socket.receive_text() is .Some(words) { socket.send("you said $words") }
+    }
+}
+
+layer Slow(api: artery.Info): http.WorkerHandler needs { Notes, std.sys.Clock, std.sys.Stdio } {
+    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        .Reply(artery.on_worker(api, mut req, { mut r => provide { Notes.Http.App } { http.App.handle(mut r) } }))
     }
 }
 
@@ -95,25 +126,26 @@ fn info() -> artery.Info {
     }
 }
 
-pub fn main() fails { std.sys.IoError, http.RouteConflict } {
+pub fn main() fails { std.sys.IoError, http.RouteConflict, http.WorkerLimitExceeded } {
     let api = info()
     let made: std.sync.Channel<Note> = std.sync.Channel.new<Note>(100)
     defer std.sync.Channel.release(move made)
-    provide { std.sys.Host, std.tasks.PoolTasks, Echo, Notes.Memory(made), Notes.Http.App, artery.App(api) } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.Memory(http.SseHubConfig {}), Echo, Notes.Memory(made), Notes.Http.App, artery.App(api), Slow(api) } {
         let signals = artery.hold_signals()?
         defer signals.close() ?? ()
         scope {
             let after = fork { announce(made) }
             defer { std.sync.Channel.close(made); std.tasks.Task.join_ok(move after) }
-            artery.serve_sockets(8080)?
+            artery.serve_all(8080, api)?
         }
     }
 }
 
 /// Runs after each reply, as a FastAPI background task does.
-fn announce(made: std.sync.Channel<Note>) needs { std.sys.Stdio } {
+fn announce(made: std.sync.Channel<Note>) needs { std.sys.Stdio, http.SseHub } {
     loop {
         let note = made.recv() ?? break
+        let _ = http.SseHub.publish("/events", http.SseFrame { event: "note", data: note.text.clone() })
         std.sys.Stdio.write_out("{\"event\":\"note_added\",\"id\":${note.id}}\n") ?? ()
     }
 }

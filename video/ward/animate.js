@@ -3,11 +3,13 @@ import bpy from 'bpy';
 import { Matrix, Quaternion } from 'mathutils';
 import { D, C, V, mat } from './kit.js';
 import { bend, syringeMatrix, handMatrix, curl, basis } from './pose.js';
+import { grip } from './grip.js';
 const s = C.scene, END = 252;
 s.frame_start = 1; s.frame_end = END; s.frame_set(1);
 const ob = (n) => D.objects.get(n), S = ob('Syringe'), P = ob('Plunger'), rig = ob('Doctor'), nr = ob('Nurse'), pr = ob('Patient');
 for (const o of [S, P, ob('DoseBase'), ob('Hand.L'), rig, nr, pr]) o.animation_data_clear();
 const P_ = JSON.parse(s['site']), { skin, back } = P_;
+grip(skin, V(P_.proximal).mul(-1)); // start from the same hold on every run
 
 const place = (o, m, f) => {
   const q = m.to_quaternion(); o.rotation_mode = 'QUATERNION';
@@ -50,14 +52,14 @@ for (const [f, k] of [[1, 0.001], [180, 0.001], [196, 0.55], [234, 1], [END, 1.0
 // Clinician: upright while priming, leaning in for the needle.
 const lean = (k, look, f) => {
   bend(rig, 'pelvis', 0.13 * k); bend(rig, 'thigh_l', -0.13 * k); bend(rig, 'thigh_r', -0.13 * k);
-  bend(rig, 'spine_01', 0.16 * k); bend(rig, 'spine_02', 0.15 * k); bend(rig, 'spine_03', 0.10 * k, 0, -0.10);
-  bend(rig, 'neck_01', 0.16 * k, 0, -0.10 + look * 0.4); bend(rig, 'head', 0.30 * k, 0, -0.22 + look);
+  bend(rig, 'spine_01', 0.16 * k); bend(rig, 'spine_02', 0.15 * k); bend(rig, 'spine_03', 0.10 * k);
+  bend(rig, 'neck_01', 0.16 * k, 0, -0.03 + look * 0.4); bend(rig, 'head', 0.30 * k, 0, -0.06 + look);
   bones(rig, ['pelvis', 'thigh_l', 'thigh_r', 'spine_01', 'spine_02', 'spine_03', 'neck_01', 'head'], f);
 };
 lean(0.12, -0.05, 1); lean(0.05, -0.15, 50); lean(0.18, -0.1, 84); lean(0.95, 0, 138); lean(1.0, 0.02, 172); lean(1.04, 0, 184); lean(1.0, 0, END);
 const HL = ob('Hand.L'), rest = HL.matrix_local.copy();
-place(HL, handMatrix(rig, 'l', [-0.45, -0.8, 0.25], [-0.6, 0.1, -0.7], [0.27, 0.62, 1.16]), 1); place(HL, handMatrix(rig, 'l', [-0.55, -0.75, 0.35], [-0.7, 0.1, -0.6], [0.22, 0.60, 1.24]), 60);
-{ const m = rest.copy(); m[2][3] += 0.07; m[1][3] += 0.05; place(HL, m, 100); } place(HL, rest, 122); place(HL, rest, END);
+place(HL, handMatrix(rig, 'l', [-0.75, -0.55, 0.25], [-0.25, 0.35, -0.9], [0.16, 0.36, 1.16]), 1); place(HL, handMatrix(rig, 'l', [-0.70, -0.55, 0.35], [-0.35, 0.40, -0.8], [0.13, 0.36, 1.24]), 60);
+{ const m = rest.copy(); m[2][3] += 0.08; m[0][3] += 0.04; m[1][3] += 0.03; place(HL, m, 100); } place(HL, rest, 122); place(HL, rest, END);
 
 // Assistant looks at the monitor, then at the arm.
 const look = (x, z, f) => { bend(nr, 'neck_01', 0.12 * x, 0, 0.35 * z); bend(nr, 'head', 0.26 * x, 0, 0.6 * z); bones(nr, ['neck_01', 'head'], f); };
@@ -77,8 +79,8 @@ let cam = ob('Cam'); if (!cam) { cam = D.objects.new('Cam', D.cameras.new('Cam')
 cam.animation_data_clear(); cam.data.animation_data_clear(); s.camera = cam; cam.rotation_mode = 'QUATERNION'; cam.data.clip_start = 0.002; cam.data.sensor_width = 36;
 const K = [ // frame, position, target, lens, roll (degrees, direction of screen up in plan)
   [1, [0.35, 0.02, 5.7], [0.0, 0.12, 0.9], 25, 152], [60, [0.22, 0.10, 3.9], [-0.02, 0.24, 1.0], 27, 128], [100, [0.05, 0.02, 3.0], [-0.06, 0.32, 1.05], 30, 108],
-  [140, [-0.30, -0.06, 2.10], [-0.14, 0.36, 1.08], 35, 94], [180, [-0.50, 0.02, 1.62], [-0.185, 0.335, 1.085], 42, 84], [226, [-0.44, 0.10, 1.42], [-0.200, 0.330, 1.080], 48, 78],
-  [234, [-0.43, 0.11, 1.40], [-0.205, 0.327, 1.078], 48, 76]];
+  [140, [-0.30, -0.06, 2.10], [-0.14, 0.36, 1.08], 35, 94], [180, [-0.50, 0.02, 1.62], [-0.125, 0.385, 1.085], 40, 84], [226, [-0.44, 0.10, 1.42], [-0.140, 0.375, 1.080], 44, 78],
+  [234, [-0.43, 0.11, 1.40], [-0.145, 0.372, 1.078], 44, 76]];
 const cr = (a, b, c, d, t) => 0.5 * (2 * b + (c - a) * t + (2 * a - 5 * b + 4 * c - d) * t * t + (3 * b - a - 3 * c + d) * t ** 3);
 const sample = (f) => {
   let i = 0; while (i < K.length - 2 && f >= K[i + 1][0]) i++;
@@ -89,7 +91,7 @@ const last = sample(234), entry = SK.add(V(0, 0, 0.002)), stop = V(P_.normal).mu
 let pq = null;
 for (let f = 1; f <= END; f++) {
   let { p, q, lens, roll } = sample(Math.min(f, 234)); p = V(p); q = V(q);
-  if (f > 234) { const t = (f - 234) / (END - 234), e = t ** 2.6; p = V(last.p).lerp(stop, 1 - (1 - e) ** 1.6); q = V(last.q).lerp(entry, Math.min(1, t * 2.2)); lens = 48 - 22 * e; roll = 76 - 70 * e; }
+  if (f > 234) { const t = (f - 234) / (END - 234), e = t ** 2.6; p = V(last.p).lerp(stop, 1 - (1 - e) ** 1.6); q = V(last.q).lerp(entry, Math.min(1, t * 2.2)); lens = 44 - 18 * e; roll = 76 - 70 * e; }
   const w = 0.0016 * Math.max(0, 1 - Math.abs(f - 183) / 9); p = p.add(V(w * Math.sin(f * 2.1), w * Math.cos(f * 2.7), 0)); // a jolt as the needle lands
   const z = p.sub(q).normalized(), u = V(Math.cos(roll * Math.PI / 180), Math.sin(roll * Math.PI / 180), 0), y = u.sub(z.mul(u.dot(z))).normalized();
   const m = basis(y.cross(z), y, z, [0, 0, 0]).to_quaternion(); if (pq && pq.dot(m) < 0) m.negate(); pq = m.copy();

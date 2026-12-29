@@ -1,76 +1,96 @@
-"""Draw the type and graphics that cut.blood animates. usage: type.py <out dir>"""
+"""Draw the type and graphics that cut.blood animates, and the letter positions it needs. usage: type.py <out dir>
+Each line gives three images: 3n the letters, 3n+1 their glow, 3n+2 a hot version (numbers only)."""
 import sys, pathlib
 import numpy as np
-from PIL import Image, ImageDraw, ImageFont, ImageFilter, ImageChops
+from PIL import Image, ImageDraw, ImageFont, ImageFilter
 here = pathlib.Path(__file__).parent
 out = pathlib.Path(sys.argv[1]); out.mkdir(parents=True, exist_ok=True)
-W, H = 1920, 1080
-CREAM, RED, WINE, INK, MINT = '#ffe9dc', '#d3082c', '#3a0612', '#0b0306', '#6fffd2'
-serif = lambda s, it=False: ImageFont.truetype(str(here / f'fonts/InstrumentSerif-{"Italic" if it else "Regular"}.ttf'), s)
-def mono(s, w=700):
-    f = ImageFont.truetype(str(here / 'fonts/JetBrainsMono.ttf'), s); f.set_variation_by_axes([w]); return f
-def new(c=None): return Image.new('RGBA', (W, H), c or (0, 0, 0, 0))
-def save(im, n): im.save(out / f'{n}.png')
+for p in out.glob('[0-9]*.png'): p.unlink()
+W, H, GLOW = 1920, 1080, 110
+RED, PALE, WINE, INK, MINT = '#f5173a', '#ffd9d2', '#2a040b', '#050102', '#6fffd2'
+def serif(s):
+    f = ImageFont.truetype(str(here / 'fonts/NotoSerif.ttf'), s); f.set_variation_by_axes([75, 700] if f.get_variation_axes()[0]['name'] == b'Width' else [700, 75]); return f
+def mono(s):
+    f = ImageFont.truetype(str(here / 'fonts/JetBrainsMono.ttf'), s); f.set_variation_by_axes([600]); return f
+slots, table = [], []
+def save(im, n): im.save(out / f'{n}.png'); slots.append(n)
+def tint(mask, c): im = Image.new('RGBA', mask.size, c); im.putalpha(mask); return im
+def halo(mask):
+    """Three blurs of the same letters: a tight bloom, a wide one, and the air around it."""
+    big = Image.new('L', (mask.width + 2 * GLOW, mask.height + 2 * GLOW)); big.paste(mask, (GLOW, GLOW))
+    a = sum(np.asarray(big.filter(ImageFilter.GaussianBlur(r)), np.float32) * k for r, k in ((5, .45), (18, .50), (42, .60)))
+    return tint(Image.fromarray(np.uint8(np.clip(a, 0, 225))), '#e00526')
 
-def big(text, box, italic=False):
-    """Mask of `text` scaled to fill the box (x, y, w, h), keeping its proportions."""
-    f = serif(700, italic); l, t, r, b = f.getbbox(text)
-    im = Image.new('L', (r - l, b - t)); ImageDraw.Draw(im).text((-l, -t), text, 255, font=f)
-    k = min(box[2] / im.width, box[3] / im.height); im = im.resize((round(im.width * k), round(im.height * k)), Image.Resampling.LANCZOS)
-    m = Image.new('L', (W, H)); m.paste(im, (box[0] + (box[2] - im.width) // 2, box[1] + (box[3] - im.height) // 2)); return m
-def window(ground, *masks):
-    """A plate of colour with the letters cut out: the footage shows through."""
-    im = new(ground); a = Image.new('L', (W, H), 255)
-    for m in masks: a = ImageChops.subtract(a, m)
-    im.putalpha(a); return im
-def put(im, xy, s, size, c, anchor='la', w=700): ImageDraw.Draw(im).text(xy, s, c, font=mono(size, w), anchor=anchor)
+def line(n, text, x, y, size, font=serif, c=RED, track=.012, right=False, number=False, glow=True):
+    """One line of type with its cap tops at y. Letters are set one by one, so each can move alone."""
+    f = font(size); cap = -f.getbbox('H', anchor='ls')[1]; pad = round(.16 * size) if number else round(.10 * size)
+    drop = pad if number else round(.30 * size); xs, q = [], 0.0
+    for i, ch in enumerate(text):
+        xs.append(q); q += f.getlength(text[i:i + 2]) - f.getlength(text[i + 1:i + 2]) + track * size
+    w, h, m = round(q) + 2 * pad, cap + pad + drop, None
+    m = Image.new('L', (w, h)); d = ImageDraw.Draw(m); ink = []
+    for ch, p in zip(text, xs):
+        d.text((pad + p, pad + cap), ch, 255, font=f, anchor='ls'); b = f.getbbox(ch, anchor='ls'); ink.append((pad + p + b[0], pad + p + b[2]))
+    if right: x -= q
+    cuts = [0.0] + [(a[1] + b[0]) / 2 for a, b in zip(ink, ink[1:])] + [w] if not number else [pad + p for p in xs] + [w]
+    save(tint(m, c), 3 * n)
+    if glow: save(halo(m), 3 * n + 1)
+    if number: save(tint(m, PALE), 3 * n + 2)
+    digits = [int(ch) if ch.isdigit() else 10 for ch in text]
+    fl = lambda v: ', '.join(f'{k / 2:.2f}' for k in v)
+    table.append(f'        {n} => Line {{ r: ui.Rect.new({fl((x - pad, y - pad, w, h))}), cuts: [{fl(cuts)}], digits: [{", ".join(map(str, digits)) if number else ""}], glow: {str(glow).lower()} }}')
+    return x + q
 
-# 1 ward tag; 2, 3 ECG strips (mint, red).
-im = new(); d = ImageDraw.Draw(im)
-put(im, (96, 84), 'OR 01', 34, CREAM); d.ellipse((222, 92, 244, 114), fill=RED); save(im, 1)
+# The name, and the same name on the end card.
+line(1, 'INTRODUCING', 116, 236, 92); line(2, 'ARTERY', 108, 372, 372, track=.004)
+line(3, 'AN HTTP FRAMEWORK', 116, 724, 92); line(4, 'WRITTEN IN BLOOD', 116, 834, 92)
+# Three features: a headline of two lines, then the real code.
+for i, (a, b, c1, c2) in enumerate([('TYPED', 'ROUTES', '@http.get(path: "/items/{id}")', 'fn item(id: u64) -> Item'),
+        ('VALIDATED', 'REQUESTS', 'type Count = u64', '    where self > 0 && self <= 99'), ('OPENAPI', 'AND LIVE DOCS', 'GET /openapi.json', 'GET /docs')]):
+    k = 5 + 4 * i; line(k, a, 110, 236, 226); line(k + 1, b, 110, 456, 226)
+    line(k + 2, c1, 116, 740, 50, mono, PALE, 0, glow=False); line(k + 3, c2, 116, 812, 50, mono, PALE, 0, glow=False)
+# The race.
+line(17, 'FASTAPI', 96, 58, 128); line(18, '4,241', 1824, 42, 158, right=True, number=True); line(19, 'REQUESTS A SECOND', 1824, 200, 40, right=True)
+line(20, 'ARTERY', 96, 880, 128); line(21, '54,535', 1824, 856, 158, right=True, number=True); line(22, 'REQUESTS A SECOND', 1824, 1014, 40, right=True)
+line(23, '13.3×', 100, 262, 520, number=True); line(24, 'THE THROUGHPUT OF FASTAPI', 116, 716, 104)
+line(25, 'GET /health. 1 core each. 30 paired runs. Flow speed to scale.', 116, 884, 34, mono, PALE, 0, glow=False)
+# Four routes.
+line(26, 'TIMES THE THROUGHPUT OF FASTAPI', 96, 84, 88)
+for i, (r, g) in enumerate([('HEALTH CHECK', '13.3×'), ('READ ONE ITEM', '14.4×'), ('LIST 20 ITEMS', '13.0×'), ('POST AN ORDER', '16.5×')]):
+    y = 270 + 158 * i; line(27 + 2 * i, r, 96, y + 26, 62); line(28 + 2 * i, g, 1510, y - 2, 138, number=True)
+line(35, 'Pale = FastAPI. 37 lines each. With 1 ms of your own CPU work per request, the gain is 1.3×.', 96, 902, 32, mono, PALE, 0, glow=False)
+# The X-ray and the address.
+line(36, 'PUT IT IN', 110, 742, 150); line(37, 'YOUR APP’S VEINS', 110, 892, 150)
+line(38, 'TYPED HTTP APIS IN BLOOD', 116, 724, 92); line(39, 'github.com/jondoescoding/artery', 116, 862, 56, mono, PALE, 0)
+
+# 200 ward tag; 201, 202 the monitor trace (mint, red); 203-206 solids; 207-210 shades; 211, 212 the number drum, still and fast.
+im = Image.new('RGBA', (W, H)); d = ImageDraw.Draw(im); d.text((96, 84), 'OR 01', PALE, font=mono(34)); d.ellipse((222, 92, 244, 114), fill=RED); save(im, 200)
 P = [(0, 0), (.10, 0), (.156, -6), (.19, 0), (.29, 0), (.32, 12), (.37, -48), (.41, 22), (.47, 0), (.61, 0), (.70, -10), (.78, 0), (1, 0)]
-for n, c in ((2, MINT), (3, RED)):
-    im = new(); d = ImageDraw.Draw(im)
+for n, c in ((201, MINT), (202, RED)):
+    im = Image.new('RGBA', (W, H)); d = ImageDraw.Draw(im)
     for i in range(8): d.line([(240 * (i + u) - 88.8, 1018 + v) for u, v in P], c, 5, joint='curve')
-    if n == 2: im = Image.alpha_composite(im.filter(ImageFilter.GaussianBlur(9)), im)
-    save(im, n)
-# 4 the name as a window, 5 its line.
-save(window(INK, big('artery', (70, 120, 1780, 700))), 4)
-im = new(); put(im, (960, 925), 'AN HTTP FRAMEWORK, WRITTEN IN BLOOD', 42, CREAM, 'mm'); save(im, 5)
+    save(Image.alpha_composite(im.filter(ImageFilter.GaussianBlur(9)), im), n)
+for n, c in ((203, RED), (204, WINE), (205, INK), (206, PALE)): save(Image.new('RGBA', (16, 16), c), n)
+def shade(n, a): im = Image.new('RGBA', (W, H), INK); im.putalpha(Image.fromarray(np.uint8(np.clip(np.broadcast_to(a, (H, W)), 0, 1) * 255))); save(im, n)
+X, Y = np.arange(W)[None, :] / W, np.arange(H)[:, None] / H; ease = lambda v: np.clip(v, 0, 1) ** 2 * (3 - 2 * np.clip(v, 0, 1))
+shade(207, .97 - .72 * ease((X - .60) / .38))                       # dark on the left, open on the right
+shade(208, .97 * np.maximum(1 - ease((Y - .17) / .16), ease((Y - .68) / .13)))  # above and below the race
+shade(209, .93 * ease((Y - .42) / .30))                            # the foot of the frame
+shade(210, .95 - .35 * ease((X - .66) / .34))                      # behind the gain
+f = serif(520); cap = -f.getbbox('H', anchor='ls')[1]; pad = round(.16 * 520); cell = cap + 2 * pad; w = round(f.getlength('0') + .012 * 520)
+m = Image.new('L', (w, cell * 11)); d = ImageDraw.Draw(m)
+for i in range(11): d.text((0, cell * i + pad + cap), str(i % 10), 255, font=f, anchor='ls')
+save(tint(m, RED), 211); a = np.asarray(m, np.float32); k = 150; c = np.cumsum(np.vstack([a[-k:], a, a[:k]]), 0); a = (c[k:] - c[:-k])[k // 2:k // 2 + a.shape[0]] / k
+save(tint(Image.fromarray(np.uint8(np.clip(a * 1.25, 0, 255))), RED), 212)
 
-# 6-8 feature plates.
-def plate(n, ground, l1, l2, ink, code, hi, hole=True):
-    m1, m2 = big(l1, (84, 70, 1752, 400)), big(l2, (84, 480, 1752, 300))
-    im = window(ground, m1, m2) if hole else new(ground)
-    if not hole:
-        for m in (m1, m2): im.paste(hi, (0, 0), m)
-    y = 838
-    for s in code: put(im, (96, y), s, 44, ink); y += 62
-    put(im, (1824, 838), f'{n - 5}/3', 44, ink, 'ra'); save(im, n)
-plate(6, CREAM, 'Typed', 'routes', WINE, ['@http.get(path: "/items/{id}")', 'fn item(id: u64) -> Item'], RED)
-plate(7, INK, 'Validated', 'requests', CREAM, ['type Count = u64', '    where self > 0 && self <= 99'], RED)
-plate(8, RED, 'OpenAPI', 'and live docs', CREAM, ['/openapi.json', '/docs'], CREAM, hole=False)
-
-# 9 race labels, 10 the gain.
-im = new(); g = np.zeros((H, W), np.float32); y = np.arange(H)[:, None]
-g += np.exp(-((y - 40) / 150) ** 2) * .62 + np.exp(-((y - 1050) / 190) ** 2) * .80
-im = Image.fromarray(np.dstack([np.full((H, W), v, np.uint8) for v in (11, 2, 5)] + [np.uint8(np.clip(g, 0, 1) * 255)]), 'RGBA')
-d = ImageDraw.Draw(im)
-d.text((92, 34), 'FastAPI', CREAM, font=serif(150)); d.text((1828, 34), '4,241', CREAM, font=serif(150), anchor='ra'); put(im, (1828, 192), 'requests/s', 34, CREAM, 'ra')
-d.text((92, 806), 'artery', CREAM, font=serif(150)); d.text((1828, 806), '54,535', CREAM, font=serif(150), anchor='ra'); put(im, (1828, 770), 'requests/s', 34, CREAM, 'ra')
-save(im, 9)
-im = new(); m = big('13.3×', (380, 300, 1160, 440)); sh = Image.new('RGBA', (W, H), (9, 0, 3, 255)); sh.putalpha(m.filter(ImageFilter.GaussianBlur(26)).point(lambda v: min(255, int(v * 1.5)))); im = Image.alpha_composite(im, sh); im.paste(CREAM, (0, 0), m); save(im, 10)
-im = new(); d = ImageDraw.Draw(im); put(im, (955, 1036), 'GET /health, 1 core each, 30 paired runs. Flow speed to scale.', 26, CREAM, 'mm'); save(im, 11)
-
-# 12 gains plate, 13-16 rows, 17-19 solids.
-im = new(CREAM); put(im, (96, 80), 'TIMES FASTER THAN FASTAPI', 40, WINE); put(im, (1824, 80), 'artery', 40, WINE, 'ra'); put(im, (1560, 80), 'FastAPI', 40, WINE, 'ra'); d = ImageDraw.Draw(im); d.rectangle((1622, 88, 1658, 124), RED); d.rectangle((1334, 88, 1370, 124), INK)
-ImageDraw.Draw(im).line((96, 156, 1824, 156), WINE, 4); put(im, (96, 940), '37 lines each. With 1 ms of your own CPU work per request, the gain is 1.3×.', 32, WINE, 'lm', 500); save(im, 12)
-for i, (r, g) in enumerate([('Health check', '13.3×'), ('Read one item', '14.4×'), ('List 20 items', '13.0×'), ('Post an order', '16.5×')]):
-    im = new(); d = ImageDraw.Draw(im); yy = 262 + 186 * i
-    put(im, (96, yy), r, 44, WINE, 'lm'); d.text((1824, yy - 6), g, RED, font=serif(190), anchor='rm'); save(im, 13 + i)
-for n, c in ((17, RED), (18, CREAM), (19, INK)): save(new(c), n)
-# 20, 21 the closing line; 22 end card address.
-for n, s, x in ((20, 'Put it in', 92), (21, 'your app’s veins.', 0)):
-    im = new(); d = ImageDraw.Draw(im); f = serif(128, True); w0 = d.textlength('Put it in ', f); total = d.textlength('Put it in your app’s veins.', f); x0 = (W - total) / 2 + (0 if n == 20 else w0)
-    d.text((x0, 988), s, CREAM, font=f, anchor='lm'); im = Image.alpha_composite(im.filter(ImageFilter.GaussianBlur(14)), im) if 0 else im; save(im, n)
-im = new(); put(im, (960, 905), 'github.com/jondoescoding/artery', 44, CREAM, 'mm'); put(im, (960, 86), 'TYPED HTTP APIS IN BLOOD', 38, CREAM, 'mm'); save(im, 22)
+(out / 'type.blood').write_text(f'''
+// Written by type.py: where each line sits, and where one letter ends and the next begins.
+pub struct Line {{ pub r: ui.Rect, pub cuts: Vec<f32>, pub digits: Vec<u32>, pub glow: bool }}
+priv fn line_at(n: u32) -> Line {{
+    match n {{
+{chr(10).join(table)}
+        _ => Line {{ r: ui.Rect.new(0.0, 0.0, 1.0, 1.0), cuts: [], digits: [], glow: false }}
+    }}
+}}
+priv fn slots() -> Vec<u32> {{ [{", ".join(map(str, slots))}] }}
+''')

@@ -1,32 +1,86 @@
 /// The final cut. Baku renders the footage; type.py draws the type; score.py makes the ward and the heart.
-/// Every cut lands on the monitor: beats fall at 0.222 s + 0.6 s * k.
+/// Every cut lands on the monitor: beats fall at 0.222 s + 0.6 s * k. finish.sh adds the letter table from type.py.
 namespace bloodshot.ward
 
 priv fn sat(x: f32) -> f32 { ui.clamp01(x) }
 priv fn out(x: f32) -> f32 { let n = 1.0 - sat(x); 1.0 - n * n * n * n }
 priv fn phase(x: f32) -> f32 { x - x.floor() }
-priv fn sin(x: f32) -> f32 { std.f32.sin(x) }
 priv fn within(t: f32, a: f32, b: f32) -> bool { t >= a && t < b }
 
-/// A full-frame drawing, scaled about the centre and moved.
-priv fn art(mut st: bloodshot.Stage, id: u32, z: f32, dx: f32, dy: f32, a: f32) {
-    st.image_clipped(id, ui.Rect.new(480.0 * (1.0 - z) + dx, 270.0 * (1.0 - z) + dy, 960.0 * z, 540.0 * z), st.canvas, sat(a), false)
-}
-priv fn film(mut st: bloodshot.Stage, plate: bloodshot.VideoPlate, at: f32, z: f32) {
+priv fn leave(t: f32, end: f32) -> f32 { sat((end - t) / 0.18) }
+
+/// A solid or a shade over the whole frame.
+priv fn wash(mut st: bloodshot.Stage, id: u32, a: f32) { if a > 0.002 { st.image_clipped(id, st.canvas, st.canvas, sat(a), false) } }
+priv fn film(mut st: bloodshot.Stage, plate: bloodshot.VideoPlate, at: f32, z: f32, dx: f32, dy: f32) {
     let ns = ((at + 0.006).to_f64() * 1000000000.0).to_u64()
-    st.video_clipped(plate, ns, ui.Rect.new(480.0 * (1.0 - z), 270.0 * (1.0 - z), 960.0 * z, 540.0 * z), st.canvas, 1.0, false)
+    st.video_clipped(plate, ns, ui.Rect.new(480.0 * (1.0 - z) + dx, 270.0 * (1.0 - z) + dy, 960.0 * z, 540.0 * z), st.canvas, 1.0, false)
 }
-/// A plate lands: it tears into bands, snaps together, then keeps creeping forward.
-priv fn slam(mut st: bloodshot.Stage, id: u32, s: f32, pulse: f32, from: f32) {
-    if s < 0.0 { return }
-    let shock = 1.0 - out(s / 0.36)
-    let z = 1.0 + shock * from + 0.012 * s + 0.010 * pulse
-    if shock < 0.01 { art(mut st, id, z, 0.0, 0.0, 1.0); return }
-    for i in 0..12 {
-        let slip = shock * 120.0 * sin(i.to_f32() * 4.1 + s * 90.0)
-        st.image_clipped(id, ui.Rect.new(480.0 * (1.0 - z) + slip, 270.0 * (1.0 - z), 960.0 * z, 540.0 * z),
-            ui.Rect.new(0.0, i.to_f32() * 45.0, 960.0, 45.0), 1.0, false)
+priv fn window(x: f32, y: f32, w: f32, h: f32) -> ui.Rect {
+    let x0 = x.max(0.0)
+    let y0 = y.max(0.0)
+    ui.Rect.new(x0, y0, (x + w).min(960.0) - x0, (y + h).min(540.0) - y0)
+}
+/// A window onto letters i to j of a line's image, and onto their glow.
+priv fn column(mut st: bloodshot.Stage, n: u32, l: Line, i: u64, j: u64, dy: f32, a: f32, g: f32) {
+    let x0 = l.r.x + l.cuts[i]
+    let w = l.cuts[j] - l.cuts[i]
+    if l.glow && g > 0.002 {
+        let left:f32 = if i == 0 { 55.0 } else { 0.0 }
+        let right:f32 = if j + 1 == l.cuts.len() { 55.0 } else { 0.0 }
+        st.image_clipped(3u32 * n + 1u32, ui.Rect.new(l.r.x - 55.0, l.r.y - 55.0 + dy, l.r.w + 110.0, l.r.h + 110.0),
+            window(x0 - left, l.r.y - 55.0, w + left + right, l.r.h + 110.0), sat(g), false)
     }
+    st.image_clipped(3u32 * n, ui.Rect.new(l.r.x, l.r.y + dy, l.r.w, l.r.h), window(x0, l.r.y, w, l.r.h), sat(a), false)
+}
+/// Letters rise one after another out of a hidden line, then stay still to be read.
+priv fn rise(mut st: bloodshot.Stage, n: u32, s: f32, a: f32) {
+    if s <= 0.0 { return }
+    let l = line_at(n)
+    let count = l.cuts.len() - 1
+    // Small print comes up as one piece.
+    if count > 40 { column(mut st, n, l, 0, count, (1.0 - out(s / 0.6)) * 12.0, a * sat(s * 2.5), a); return }
+    let step = 0.05f32.min(0.9 / count.to_f32())
+    let long = count > 11
+    if long && s < step * (count - 1).to_f32() + 0.60 { column(mut st, n, l, 0, count, 0.0, 0.0, a * sat((s - 0.5) / 0.9)) }
+    let still = 0u64
+    let by = if long { 2u64 } else { 1u64 }
+    for k in 0..(count + by - 1) / by {
+        let i = k * by
+        let j = if i + by > count { count } else { i + by }
+        let q = (s - step * i.to_f32()) / 0.60
+        if q >= 1.0 { still = j; continue }
+        if q <= 0.0 { continue }
+        let e = out(q)
+        column(mut st, n, l, i, j, (1.0 - e) * l.r.h * 0.62, a * sat(q * 3.0), if long { 0.0 } else { a * sat((q - 0.2) / 0.8) })
+    }
+    if still > 0 { column(mut st, n, l, 0, still, 0.0, a, if long && still < count { 0.0 } else { a }) }
+}
+/// Numbers roll like a counter; the digits lock from left to right, flash, and stay.
+priv fn roll(mut st: bloodshot.Stage, n: u32, s: f32, a: f32) {
+    if s <= 0.0 { return }
+    let l = line_at(n)
+    let count = l.digits.len()
+    let locked = 1.15 + 0.16 * (count - 1).to_f32()
+    let glow = a * (0.22 + 0.78 * sat((s - 0.9) / 0.5))
+    let fade = a * sat(s * 5.0)
+    column(mut st, n, l, 0, count, 0.0, if s >= locked { a } else { 0.0 }, glow)
+    for i in 0..count {
+        if s >= locked { break }
+        let d = l.digits[i]
+        let stop = 1.15 + 0.16 * i.to_f32()
+        if d > 9u32 || s >= stop { column(mut st, n, l, i, i + 1, 0.0, fade, 0.0); continue }
+        let left = 1.0 - s / stop
+        let total = d.to_f32() + 20.0
+        let p = phase(total * (1.0 - left * left * left) / 10.0) * 10.0
+        let fast = sat((total * 3.0 * left * left / stop / 60.0 - 0.10) / 0.16)
+        let w = l.cuts[i + 1] - l.cuts[i]
+        let drum = ui.Rect.new(l.r.x + l.cuts[i], l.r.y - p * l.r.h, w, l.r.h * 11.0)
+        let slit = ui.Rect.new(l.r.x + l.cuts[i], l.r.y, w, l.r.h)
+        st.image_clipped(211u32, drum, slit, fade * (1.0 - fast), false)
+        st.image_clipped(212u32, drum, slit, fade * fast, false)
+    }
+    let hot = if s < locked { 0.0f32 } else { 1.0 - out((s - locked) / 1.1) }
+    if hot > 0.01 { st.image_clipped(3u32 * n + 2u32, l.r, l.r, a * hot, false) }
 }
 /// The monitor trace is swept once per eight beats and leaves the old trace dim behind it.
 priv fn ecg(mut st: bloodshot.Stage, id: u32, t: f32, a: f32) {
@@ -34,62 +88,98 @@ priv fn ecg(mut st: bloodshot.Stage, id: u32, t: f32, a: f32) {
     st.image_clipped(id, st.canvas, ui.Rect.new(0.0, 470.0, 960.0, 70.0), 0.18 * a, false)
     if head > 1.0 { st.image_clipped(id, st.canvas, ui.Rect.new(0.0, 470.0, head, 70.0), a, false) }
 }
+/// A feature: two lines of headline, then the code that does it. 3.6 s each.
+priv fn feature(mut st: bloodshot.Stage, plate: bloodshot.VideoPlate, first: u32, from: f32, s: f32, z: f32, dy: f32, pulse: f32) {
+    film(mut st, plate, from + s, z + 0.014 * pulse, 170.0, dy)
+    wash(mut st, 207u32, 1.0)
+    let a = leave(s, 3.6)
+    rise(mut st, first, s - 0.05, a)
+    rise(mut st, first + 1u32, s - 0.30, a)
+    rise(mut st, first + 2u32, s - 0.75, a)
+    rise(mut st, first + 3u32, s - 0.95, a)
+}
 priv fn shot(mut st: bloodshot.Stage, plate: bloodshot.VideoPlate, t: f32) {
     let beat = phase((t - 0.222) / 0.6)
     let pulse:f32 = if t < 0.222 { 0.0 } else { 1.0 - out(beat * 2.2) }
     if t < 8.4 {
-        film(mut st, plate, t, 1.0 + 0.004 * pulse)
-        art(mut st, 1, 1.0, 0.0, 0.0, sat(t * 3.0) * sat((7.4 - t) * 4.0) * (0.75 + 0.25 * pulse))
-        art(mut st, 17, 1.0, 0.0, 0.0, 0.9 * sat((t - 8.27) / 0.13))
-        ecg(mut st, 2, t, sat((8.0 - t) * 3.0))
-    } else if t < 15.222 {
-        film(mut st, plate, t, (if t >= 9.822 { 1.45f32 } else { 1.0f32 }) + 0.014 * pulse)
-        art(mut st, 17, 1.0, 0.0, 0.0, 0.9 * (1.0 - out((t - 8.4) / 0.4)))
-        // A red wash keeps the letters legible where the vessel is dark.
-        if within(t, 9.822, 11.622) || within(t, 12.822, 14.022) { art(mut st, 17, 1.0, 0.0, 0.0, 0.50) }
-        if within(t, 9.822, 11.622) {
-            slam(mut st, 4, t - 9.822, pulse, 1.9)
-            art(mut st, 5, 1.0, 0.0, 14.0 * (1.0 - out((t - 10.422) * 3.0)), (t - 10.422) * 6.0)
-        }
-        if within(t, 11.622, 12.822) { slam(mut st, 6, t - 11.622, pulse, 0.8) }
-        if within(t, 12.822, 14.022) { slam(mut st, 7, t - 12.822, pulse, 0.8) }
-        if within(t, 14.022, 15.222) { slam(mut st, 8, t - 14.022, pulse, 0.5) }
-        ecg(mut st, if within(t, 11.622, 12.822) { 3u32 } else { 2u32 }, t, if t >= 14.022 { 0.0 } else { 1.0 })
-    } else if t < 19.422 {
-        let s = t - 15.222
-        film(mut st, plate, 18.4 + s, 1.0 + 0.01 * pulse)
-        art(mut st, 9, 1.0, 0.0, 0.0, s * 5.0)
-        art(mut st, 11, 1.0, 0.0, 0.0, (s - 0.5) * 4.0)
-        if t >= 17.022 { slam(mut st, 10, t - 17.022, pulse, 2.2) }
-        art(mut st, 18, 1.0, 0.0, 0.0, 0.8 * (1.0 - out(s / 0.25)))
-    } else if t < 21.822 {
-        let s = t - 19.422
-        art(mut st, 12, 1.0, 0.0, 0.0, 1.0)
+        film(mut st, plate, t, 1.0 + 0.004 * pulse, 0.0, 0.0)
+        wash(mut st, 200u32, sat(t * 3.0) * sat((7.4 - t) * 4.0) * (0.75 + 0.25 * pulse))
+        wash(mut st, 203u32, 0.9 * sat((t - 8.27) / 0.13))
+        ecg(mut st, 201u32, t, sat((8.0 - t) * 3.0))
+    } else if t < 13.422 {
+        let s = t - 9.822
+        let dark = out(s / 0.7)
+        film(mut st, plate, t, 1.0 + 0.42 * dark + 0.014 * pulse, 170.0 * dark, 0.0)
+        wash(mut st, 203u32, 0.9 * (1.0 - out((t - 8.4) / 0.4)))
+        wash(mut st, 207u32, dark)
+        let a = leave(t, 13.422)
+        rise(mut st, 1u32, s - 0.05, a)
+        rise(mut st, 2u32, s - 0.30, a)
+        rise(mut st, 3u32, s - 0.85, a)
+        rise(mut st, 4u32, s - 1.10, a)
+        ecg(mut st, 201u32, t, 1.0)
+    } else if t < 24.222 {
+        // The same flight, picked up at other places on the same beat.
+        if t < 17.022 { feature(mut st, plate, 5u32, 13.422, t - 13.422, 1.42, 0.0, pulse) }
+        else if t < 20.622 { feature(mut st, plate, 9u32, 11.022, t - 17.022, 1.60, 60.0, pulse) }
+        else { feature(mut st, plate, 13u32, 14.622, t - 20.622, 1.50, -50.0, pulse) }
+        ecg(mut st, 202u32, t, 1.0)
+    } else if t < 28.422 {
+        let s = t - 24.222
+        film(mut st, plate, 18.4 + s, 1.0 + 0.01 * pulse, 0.0, 0.0)
+        wash(mut st, 208u32, 1.0)
+        let a = leave(s, 4.2)
+        rise(mut st, 17u32, s - 0.05, a)
+        roll(mut st, 18u32, s - 0.15, a)
+        rise(mut st, 19u32, s - 0.35, a)
+        rise(mut st, 20u32, s - 0.50, a)
+        roll(mut st, 21u32, s - 0.60, a)
+        rise(mut st, 22u32, s - 0.80, a)
+        wash(mut st, 206u32, 0.7 * (1.0 - out(s / 0.25)))
+    } else if t < 31.422 {
+        let s = t - 28.422
+        film(mut st, plate, 18.4 + s, 1.75 + 0.012 * pulse, 120.0, -165.0)
+        wash(mut st, 210u32, 1.0)
+        let a = leave(s, 3.0)
+        roll(mut st, 23u32, s, a)
+        rise(mut st, 24u32, s - 0.25, a)
+        rise(mut st, 25u32, s - 0.55, a)
+    } else if t < 38.022 {
+        let s = t - 31.422
+        let a = leave(s, 6.6)
+        wash(mut st, 205u32, 1.0)
+        rise(mut st, 26u32, s - 0.05, a)
         let gains: [f32; 4] = [13.25, 14.36, 13.0, 16.49]
         for i in 0..4 {
-            let r = s - 0.12 - 0.3 * i.to_f32()
+            let r = s - 1.0 - 0.3 * i.to_f32()
             if r <= 0.0 { continue }
-            let w = 380.0 * gains[i] / 16.49 * out(r * 1.7)
-            let y = 131.0 + 93.0 * i.to_f32()
-            art(mut st, 13u32 + i.to_u32(), 1.0, 90.0 * (1.0 - out(r * 3.0)), 0.0, r * 7.0)
-            st.image_clipped(17, st.canvas, ui.Rect.new(262.0, y - 21.0, w, 42.0), 1.0, false)
-            st.image_clipped(19, st.canvas, ui.Rect.new(262.0, y - 21.0, 380.0 / 16.49, 42.0), sat(r * 9.0), false)
+            let y = 143.0 + 79.0 * i.to_f32()
+            let w = 420.0 * gains[i] / 16.49 * out(r / 1.5)
+            rise(mut st, 27u32 + 2u32 * i.to_u32(), r, a)
+            st.image_clipped(204u32, st.canvas, ui.Rect.new(312.0, y, 420.0, 40.0), a * sat(r * 6.0), false)
+            st.image_clipped(203u32, st.canvas, ui.Rect.new(312.0, y, w, 40.0), a, false)
+            st.image_clipped(206u32, st.canvas, ui.Rect.new(312.0, y, 420.0 / 16.49, 40.0), a * sat(r * 6.0), false)
+            roll(mut st, 28u32 + 2u32 * i.to_u32(), r, a)
         }
-        ecg(mut st, 3, t, 0.9)
-    } else if t < 26.822 {
-        let s = t - 21.822
-        film(mut st, plate, 22.6 + s, 1.0 + 0.008 * pulse)
-        art(mut st, 17, 1.0, 0.0, 0.0, 0.85 * (1.0 - out(s / 0.4)))
-        art(mut st, 20, 1.0, 0.0, 20.0 * (1.0 - out((s - 2.4) * 2.4)), (s - 2.4) * 5.0)
-        art(mut st, 21, 1.0, 0.0, 20.0 * (1.0 - out((s - 3.0) * 2.4)), (s - 3.0) * 5.0)
+        rise(mut st, 35u32, s - 2.4, a)
+        ecg(mut st, 202u32, t, 0.9)
+    } else if t < 42.822 {
+        let s = t - 38.022
+        film(mut st, plate, 22.6 + s, 1.0 + 0.008 * pulse, 0.0, 0.0)
+        wash(mut st, 203u32, 0.85 * (1.0 - out(s / 0.4)))
+        wash(mut st, 209u32, sat((s - 0.7) / 0.6))
+        let a = leave(s, 4.8)
+        rise(mut st, 36u32, s - 1.2, a)
+        rise(mut st, 37u32, s - 1.5, a)
     } else {
-        let s = t - 26.822
-        film(mut st, plate, 14.0 + s, 1.45 + 0.03 * pulse)
-        art(mut st, 17, 1.0, 0.0, 0.0, 0.46 + 0.22 * pulse)
-        slam(mut st, 4, s, pulse, 2.4)
-        art(mut st, 22, 1.0, 0.0, 12.0 * (1.0 - out((s - 0.6) * 3.0)), (s - 0.6) * 5.0)
-        ecg(mut st, 2, t, 1.0)
-        art(mut st, 19, 1.0, 0.0, 0.0, (s - 3.24) / 0.16)
+        let s = t - 42.822
+        film(mut st, plate, 9.822 + s, 1.42 + 0.02 * pulse, 170.0, 0.0)
+        wash(mut st, 207u32, 1.0)
+        rise(mut st, 2u32, s - 0.05, 1.0)
+        rise(mut st, 38u32, s - 0.60, 1.0)
+        rise(mut st, 39u32, s - 0.95, 1.0)
+        ecg(mut st, 201u32, t, 1.0)
+        wash(mut st, 205u32, (s - 4.62) / 0.16)
     }
 }
 @derive(Copy)
@@ -101,23 +191,23 @@ impl bloodshot.Painter for Ward {
 }
 priv fn scene(plate: bloodshot.VideoPlate) -> bloodshot.Scene<Ward> needs { std.sys.Fs } fails { bloodshot.Error } {
     let seq = bloodshot.Seq.new()
-    let len = bloodshot.ms(30222)
+    let len = bloodshot.ms(47622)
     let track = audio.sfx.Track.new(len, 48000u32)
     let cuts: Vec<u64> = []
-    for n in [8400u64, 9822, 11622, 12822, 14022, 15222, 19422, 21822, 26822] {
+    for n in [8400u64, 9822, 13422, 17022, 20622, 24222, 28422, 31422, 38022, 42822] {
         seq.seek(bloodshot.ms(n))
         let _ = seq.beat("cut-$n")
         cuts.push(bloodshot.ms(n))
         let at = n.to_f64() / 1000.0
         track.add_cinema_impact(at, 0.9, -5.0)
     }
-    for n in [8.4f64, 9.822, 15.222, 21.822, 26.822] { track.add_anticipation_riser(n, 0.9, -13.0) }
-    track.add_cinema_impact(17.022, 1.4, -3.0)
+    for n in [8.4f64, 9.822, 24.222, 28.422, 38.022, 42.822] { track.add_anticipation_riser(n, 0.9, -13.0) }
+    track.add_cinema_impact(28.422, 1.4, -3.0)
     let fx = "target/ward-fx.wav"
     bloodshot.write_wav_i16(fx, track.master_clean(-20.0, -4.0))?
     seq.seek(len)
     let images: Vec<bloodshot.ImageSpec> = []
-    for i in 1..23 { images.push(bloodshot.ImageSpec { slot: i.to_u32(), path: "target/kit/$i.png" }) }
+    for i in slots() { images.push(bloodshot.ImageSpec { slot: i, path: "target/kit/$i.png" }) }
     bloodshot.Scene<Ward> {
         title: "Artery / Ward", duration_ns: len, tl: seq.compile_timeline()?
         spec: bloodshot.CanvasSpec.hd1080p60(), rig: Ward { plate }

@@ -2,14 +2,14 @@
 import bpy from 'bpy';
 import { Quaternion, Matrix } from 'mathutils';
 import { D, C, V, mat, box, cyl, fabric, wire } from './kit.js';
-import { patient, doctor, nurse, site, empty, ik, handMatrix, syringeMatrix, curl, basis, bend } from './pose.js';
+import { patient, nurse, site, empty, ik, handMatrix, syringeMatrix, curl, basis } from './pose.js';
+import { grip } from './grip.js';
 import { room } from './room.js';
 const s = C.scene;
 s.render.fps = 30; s.frame_start = 1; s.frame_end = 252; s.frame_set(1);
 
 patient(); const hit = site();
-const DX = hit.skin[0] + 0.30, DY = hit.skin[1] + 0.60;
-doctor(1, DX, DY); nurse();
+nurse();
 for (const o of D.objects) if (/toigo_gloves/.test(o.name)) { o.data.materials.clear(); o.data.materials.append(mat('Nitrile', [0.03, 0.16, 0.42], { Roughness: 0.38 })); }
 for (const n of ['Doctor.top', 'Doctor.trousers', 'Doctor.cap', 'Nurse.top', 'Nurse.trousers', 'Nurse.cap', 'Patient.gown']) {
   const o = D.objects.get(n), so = o.modifiers.new('Thick', 'SOLIDIFY'); so.thickness = 0.0025; so.offset = -1;
@@ -34,17 +34,8 @@ const DO = empty('DoseBase', basis([1, 0, 0], [0, 1, 0], [0, 0, 1], [0, 0, 0.056
 const P = empty('Plunger', basis([1, 0, 0], [0, 1, 0], [0, 0, 1]), S);
 t('S.stopper', 0.0079, 0.1115, 0.1185, black, P); t('S.rod', 0.0034, 0.118, 0.176, white, P); t('S.press', 0.0120, 0.175, 0.178, white, P);
 
-// Grip.
-const rig = D.objects.get('Doctor'); C.view_layer.update();
-const HR = empty('Hand.R', handMatrix(rig, 'r', V(1, 0, 0.10), V(-0.10, 0, 1), [-0.128, 0.004, 0.100]), S);
-const PR = empty('Elbow.R', Matrix.Translation(V(hit.skin[0] - 0.25, hit.skin[1] + 0.75, 1.0)));
-ik(rig, 'r', HR, PR, 0);
-for (const f of ['index', 'middle']) curl(rig, 'r', f, [0.30, 0.35, 0.30]); curl(rig, 'r', 'ring', [0.75, 0.8, 0.5]); curl(rig, 'r', 'pinky', [0.9, 0.8, 0.5]);
-const T = empty('Thumb', Matrix.Translation(V(-0.002, 0, 0.186)), P); const tk = rig.pose.bones.get('thumb_03_r').constraints.new('IK'); tk.target = T; tk.chain_count = 3;
-const hold = hit.skin.add(hit.distal.mul(0.165));
-const HL = empty('Hand.L', handMatrix(rig, 'l', [-0.35, -1, -0.12], [0.05, -0.12, -1], [hold[0] + 0.045, hold[1] + 0.085, hold[2] + 0.034]));
-const PL = empty('Elbow.L', Matrix.Translation(V(hit.skin[0] + 0.95, hit.skin[1] + 0.75, 1.0))); ik(rig, 'l', HL, PL, 0);
-for (const [n, a] of [['index', 0.25], ['middle', 0.3], ['ring', 0.35], ['pinky', 0.4]]) curl(rig, 'l', n, [a, a * 1.3, a]);
+// Clinician and grip.
+grip([...hit.skin], hit.distal);
 
 // Assistant's hands: one on the patient's shoulder, one on the forearm.
 const nr = D.objects.get('Nurse'), pr = D.objects.get('Patient'), pw = (b) => V(pr.matrix_world.matmul(pr.pose.bones.get(b).head));
@@ -68,4 +59,4 @@ cl.collision_settings.distance_min = 0.006; cl.collision_settings.use_self_colli
 const solids = []; const solid = (o, th = 0.012) => { const c = o.modifiers.new('Collision', 'COLLISION'); o.collision.thickness_outer = th; o.collision.cloth_friction = 80; solids.push(o); };
 bpy.ops.mesh.primitive_cube_add({ size: 1, location: [0.05, 0, 0.845] }); const bc = C.active_object; bc.name = 'Collider.table'; bc.scale = [2.0, 0.58, 0.11]; solid(bc); solid(D.objects.get('Patient.body'), 0.010);
 s['site'] = JSON.stringify({ skin: [...hit.skin], back: [...back], normal: [...hit.normal], proximal: [...hit.proximal] });
-return { skin: [...hit.skin], elbow: [...hit.elbow], wrist: [...hit.wrist], back: [...back], DX, DY, objects: D.objects.length };
+return { skin: [...hit.skin], elbow: [...hit.elbow], wrist: [...hit.wrist], back: [...back], objects: D.objects.length };

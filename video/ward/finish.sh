@@ -5,7 +5,7 @@ cd /projects/artery/scratch; K=bs/target/kit; mkdir -p $K
 uv run -q --with numpy --with pillow python ../video/ward/type.py $K
 uv run -q --python 3.13 --with numpy python ../video/ward/score.py $K/score.wav
 ../video/ward/conform.sh mh $K/footage.mp4
-cp ../video/ward/cut.blood bs/src/examples/flagship/ward.blood
+cat ../video/ward/cut.blood $K/type.blood > bs/src/examples/flagship/ward.blood
 docker exec bs-ward ./scripts/bloodshot verify ward
 docker exec bs-ward target/ward --render target/ward-raw.mp4 --shutter-samples 1
 ffmpeg -y -v error -i bs/target/ward-raw.mp4 -i $K/score.wav -i bs/target/ward-fx.wav -filter_complex \

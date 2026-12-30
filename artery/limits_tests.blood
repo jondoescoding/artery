@@ -1,0 +1,98 @@
+/// The connection limit: which number wins, what stops a server, and what its log says.
+namespace artery
+
+test "max_conns wins over options, and Blood's 10,000 is not the default" {
+    assert limited(http.ServeOptions {}, 70_000).max_conns == 70_000
+    assert limited(http.ServeOptions { max_conns: 20 }, 0).max_conns == 20
+    assert limited(http.ServeOptions { max_conns: 0 }, 0).max_conns == MAX_CONNS
+    assert limited(http.ServeOptions { addr: http.ANY_ADDR, drain_ms: 7 }, 5).addr == http.ANY_ADDR
+    assert limited(http.ServeOptions { drain_ms: 7 }, 5).drain_ms == 7
+    assert MAX_CONNS > 10_000
+}
+
+test "the file limit comes from the soft column" {
+    let head = "Limit                     Soft Limit           Hard Limit           Units     \n"
+    assert file_limit("${head}Max open files            1024                 524288               files     \n") is .Some(1024)
+    assert file_limit("${head}Max open files            unlimited            unlimited            files     \n") is .None
+    assert file_limit("${head}Max processes             5                    5                    processes \n") is .None
+    assert file_limit("") is .None
+}
+
+test "the setting and the file limit are told apart" {
+    let w = LimitWatch { max_conns: 10, queues: false, first: 6 }
+    assert LimitWatch.stopped_by(w, .Some(15)) == .Nothing
+    assert LimitWatch.stopped_by(w, .Some(16)) == .Setting
+    assert LimitWatch.stopped_by(w, .None) == .Files
+}
+
+/// `Net` in a process that has no file number left.
+priv layer NoFiles: std.sys.Net needs { std.sys.Net } {
+    fn socket(_family: std.sys.IpFamily, _kind: std.sys.SockKind) -> std.os.Fd fails { std.sys.IoError } { fail std.sys.io_of(std.os.EMFILE, "") }
+    ..
+}
+
+test "a limit that stays reached is logged once a minute" {
+    provide { std.sys.Net.Live, std.sys.Stdio.Capture } {
+        let w = LimitWatch { max_conns: 10, queues: false, first: 0 }
+        provide { NoFiles } { for ms in [1_000u64, 1_100, 1_300, 60_900, 61_100] { LimitWatch.look(mut w, ms) } }
+        let log = std.sys.Stdio.CaptureControl.stdout_text()?
+        assert log.split("\n").filter({ l => l.contains("file_limit_reached") }).len() == 2
+        assert !log.contains("max_conns_reached")
+    }
+}
+
+test "a low file limit warns at start" {
+    provide { std.sys.Net.Live, std.sys.SystemFs, std.sys.Stdio.Capture } {
+        let _ = LimitWatch.start(http.ServeOptions { max_conns: 4_000_000_000 })
+        assert std.sys.Stdio.CaptureControl.stdout_text()?.contains("file_limit_low")
+    }
+}
+
+priv fn free_port() -> u16 needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = http.listen(0)?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.local_port(fd)?
+}
+
+priv fn dial(port: u16) -> std.os.Fd needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    for _ in 0..100 {
+        if (try std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)) is .Ok(fd) { return fd }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+    std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+}
+
+/// The start of the answer to one request; empty when the server closed the connection.
+priv fn ask(fd: std.os.Fd) -> str needs { std.sys.Net } {
+    std.sys.Net.send(fd, "GET /open HTTP/1.1\r\nHost: a\r\n\r\n") ?? ()
+    let into = std.bytes.Bytes.new()
+    let _ = std.sys.Net.recv_upto(fd, mut into, 4096) ?? 0
+    std.text.from_utf8_lossy(into.view_of()).clone()
+}
+
+test "serve answers max_conns connections, closes the next one and says why" {
+    let api = info(.Open)
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Signals.Live, std.sys.SystemFs, std.tasks.PoolTasks, std.sys.Stdio.Capture, Rows.Fixed, Rows.Http.App, App(api) } {
+        let port = free_port()?
+        scope {
+            let token = std.tasks.scope_token()
+            let server = fork { serve(port, max_conns: 3) catch { _ => () } }
+            defer { token.cancel(); let _ = std.tasks.Task.join(move server) }
+            let a = dial(port)?
+            defer std.sys.Net.close_quiet(move a)
+            let b = dial(port)?
+            defer std.sys.Net.close_quiet(move b)
+            let c = dial(port)?
+            defer std.sys.Net.close_quiet(move c)
+            assert ask(a).starts_with("HTTP/1.1 200")
+            assert ask(b).starts_with("HTTP/1.1 200")
+            assert ask(c).starts_with("HTTP/1.1 200")
+            let d = dial(port)?
+            defer std.sys.Net.close_quiet(move d)
+            assert ask(d) == ""
+            assert ask(a).starts_with("HTTP/1.1 200")
+            std.sys.Clock.sleep(std.time.millis(500))
+            assert std.sys.Stdio.CaptureControl.stdout_text()?.contains("max_conns_reached")
+        }
+    }
+}

@@ -1,0 +1,90 @@
+/// How many connections a server holds, and the log lines that say which limit stops it.
+namespace artery
+
+/// The most connections one server holds open, when the caller gives no number. One that
+/// waits between requests costs about 4.3 KB, most of it in the kernel, so a full server needs about
+/// 215 MB. [[serve_all]] on `io_uring` needs about twice that. See `bench/conns.py`.
+pub const MAX_CONNS: u64 = 50_000
+
+/// How often a server looks at its limits, in milliseconds.
+priv const LOOK_MS: u64 = 200
+
+/// How long a limit that stays reached waits before its next log line, in milliseconds.
+priv const REPEAT_MS: u64 = 60_000
+
+/// `options` with the connection limit to use: `max_conns`, else the one in `options`, else
+/// [[MAX_CONNS]].
+priv fn limited(options: http.ServeOptions, max_conns: u64) -> http.ServeOptions {
+    let max = if max_conns > 0 { max_conns } else if options.max_conns > 0 { options.max_conns } else { MAX_CONNS }
+    http.ServeOptions { max_conns: max, ..options }
+}
+
+/// What stops new connections now.
+@derive(Copy, Eq, Show)
+priv enum Stop { Nothing, Setting, Files }
+
+/// Looks at the limits of one server.
+@derive(Copy)
+priv struct LimitWatch { max_conns: u64, queues: bool, first: u64, next_ms: u64 = 0, quiet_ms: u64 = 0 }
+
+/// Starts the watch, and warns when the process may not open enough files for `options.max_conns`.
+fn LimitWatch.start(options: http.ServeOptions) -> LimitWatch needs { std.sys.Net, std.sys.Fs, std.sys.Stdio } {
+    let first: u64 = lowest_free() ?? 0
+    if file_limit(std.sys.Fs.read_text("/proc/self/limits") ?? "") is .Some(files) && files < options.max_conns + first {
+        warn("file_limit_low", options.max_conns, "This process can open $files files, so it stops before max_conns. Raise the limit: ulimit -n, or docker run --ulimit nofile=${options.max_conns + 1000}.")
+    }
+    LimitWatch { max_conns: options.max_conns, queues: options.config.queue_at_cap, first }
+}
+
+/// Writes a log line when a limit is reached, and again each minute while it stays reached.
+fn LimitWatch.look(mut w: LimitWatch, now_ms: u64) needs { std.sys.Net, std.sys.Stdio } {
+    if now_ms < w.next_ms { return }
+    w.next_ms = now_ms + LOOK_MS
+    let stop = LimitWatch.stopped_by(w, lowest_free())
+    if stop is .Nothing || now_ms < w.quiet_ms { return }
+    w.quiet_ms = now_ms + REPEAT_MS
+    if stop is .Files {
+        warn("file_limit_reached", w.max_conns, "The process cannot open more files, so new connections wait. This is the operating system limit (ulimit -n), not max_conns.")
+    } else {
+        let then = if w.queues { "wait" } else { "are closed at once" }
+        warn("max_conns_reached", w.max_conns, "The server is at its max_conns setting, so new connections $then. Raise it with max_conns: ${w.max_conns * 2}.")
+    }
+}
+
+/// The system gives a new file the lowest free number, so every number below `free` is in use.
+/// The files open before the first connection do not count. Other files the app opens later do, so
+/// the line can come that many connections early.
+fn LimitWatch.stopped_by(w: LimitWatch, free: Option<u64>) -> Stop {
+    match free {
+        .None => .Files,
+        .Some(n) => if n >= w.first + w.max_conns { .Setting } else { .Nothing },
+    }
+}
+
+/// The number a new file gets now. `.None` when the process can open no more, `0` when it cannot tell.
+priv fn lowest_free() -> Option<u64> needs { std.sys.Net } {
+    let fd = std.sys.Net.socket(.V4, std.sys.SockKind.Stream) catch { e => return match e.kind {
+        .Other { code } if code == std.os.EMFILE || code == std.os.ENFILE => .None,
+        _ => .Some(0),
+    } }
+    let n: u64 = fd.borrow().raw_fd().to_u64()
+    std.sys.Net.close_quiet(move fd)
+    .Some(n)
+}
+
+/// The soft file limit in the text of Linux's `/proc/self/limits`. `.None` for no limit or no such line.
+priv fn file_limit(limits: str) -> Option<u64> {
+    for line in limits.lines() {
+        if !line.starts_with("Max open files") { continue }
+        for word in line.split(" ") {
+            if word == "unlimited" { return .None }
+            let n: Option<u64> = try std.num.parse_u64(word)
+            if n is .Some(_) { return n }
+        }
+    }
+    .None
+}
+
+priv fn warn(event: str, max_conns: u64, message: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out("{\"level\":\"warn\",\"event\":\"$event\",\"max_conns\":$max_conns,\"message\":${std.json.encode(message)}}\n") ?? ()
+}

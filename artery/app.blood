@@ -145,11 +145,15 @@ pub fn hold_signals() -> std.sys.SignalWatcher needs { std.sys.Signals } fails {
 }
 
 /// Serves the provided app on every interface until SIGINT or SIGTERM, then lets open requests end.
-pub fn serve(port: u16, options: http.ServeOptions = http.ServeOptions { addr: http.ANY_ADDR })
-    needs { http.App, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals } fails { std.sys.IoError, http.RouteConflict } {
+/// It holds up to `max_conns` connections and closes the next one at once; `0` takes the number in
+/// `options`. A log line says when the server is at that limit.
+pub fn serve(port: u16, options: http.ServeOptions = http.ServeOptions { addr: http.ANY_ADDR, max_conns: MAX_CONNS, tick_ms: .Some(LOOK_MS) }, max_conns: u64 = 0)
+    needs { http.App, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, http.RouteConflict } {
     let listener = http.listen_reuseport_on(options.addr, port)?
     defer { std.sys.Net.close(move listener) ?? () }
     let signals = hold_signals()?
     defer signals.close() ?? ()
-    http.serve_on_signals(listener, signals, options, { _ => .Continue })?
+    let options = limited(options, max_conns)
+    let watch = LimitWatch.start(options)
+    http.serve_on_signals(listener, signals, options, { now_ms => LimitWatch.look(mut watch, now_ms); .Continue })?
 }

@@ -153,9 +153,10 @@ priv fn accept_head(key: str) -> http.ResponseHead {
     head
 }
 
-/// Stops the server when a signal waits.
-priv layer StopOnSignal(signals: std.sys.SignalWatcher): http.Ticker needs { std.sys.Signals } {
-    fn on_tick(_now_ms: u64) -> http.TickAction {
+/// Stops the server when a signal waits, and watches its limits.
+priv layer StopOnSignal(signals: std.sys.SignalWatcher, watch: std.sync.Shared<std.sync.Mutex<LimitWatch>>): http.Ticker needs { std.sys.Signals, std.sys.Net, std.sys.Stdio } {
+    fn on_tick(now_ms: u64) -> http.TickAction {
+        std.sync.Shared.with_mutex(watch, { mut w => LimitWatch.look(mut w, now_ms) })
         let pending: bool = (std.sys.Signals.try_recv(signals) ?? .None) is .Some(_)
         if pending { .Stop } else { .Continue }
     }
@@ -164,14 +165,18 @@ priv layer StopOnSignal(signals: std.sys.SignalWatcher): http.Ticker needs { std
 /// `artery.serve` for an app with `Sockets`, or with routes marked `body_plan: .Worker`. It serves
 /// up to [[MAX_SOCKETS]] WebSockets at once and runs up to `workers` slow routes at once, so a slow
 /// call holds up nobody else, as a plain `def` route does in FastAPI. The provided
-/// `http.WorkerHandler` answers those with [[on_worker]].
-pub fn serve_all(port: u16, info: Info, workers: u64 = 8, options: http.ServeOptions = http.ServeOptions { addr: http.ANY_ADDR, tick_ms: .Some(200) })
-    needs { http.App, http.SseHub, http.WorkerHandler, Sockets, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.tasks.Tasks }
+/// `http.WorkerHandler` answers those with [[on_worker]]. `max_conns` is as in [[serve]]; a
+/// WebSocket counts against [[MAX_SOCKETS]] only.
+pub fn serve_all(port: u16, info: Info, workers: u64 = 8, options: http.ServeOptions = http.ServeOptions { addr: http.ANY_ADDR, max_conns: MAX_CONNS, tick_ms: .Some(LOOK_MS) }, max_conns: u64 = 0)
+    needs { http.App, http.SseHub, http.WorkerHandler, Sockets, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
     fails { std.sys.IoError, http.RouteConflict, http.WorkerLimitExceeded } {
     let listener = http.listen_reuseport_on(options.addr, port)?
     defer { std.sys.Net.close(move listener) ?? () }
     let signals = hold_signals()?
     defer signals.close() ?? ()
+    let options = limited(options, max_conns)
+    let watch: std.sync.Shared<std.sync.Mutex<LimitWatch>> = std.sync.Shared.new_mutex<LimitWatch>(LimitWatch.start(options))
+    defer std.sync.Shared.release_mutex(move watch)
     let queue: std.sync.Channel<Waiting> = std.sync.Channel.unbounded<Waiting>()
     defer std.sync.Channel.close_drain(move queue) { move w => w.drop() }
     let pool = http.WorkerPool.new(http.WorkerConfig { offload: http.OffloadOptions { max_in_flight: 1024 }, workers })?
@@ -181,7 +186,7 @@ pub fn serve_all(port: u16, info: Info, workers: u64 = 8, options: http.ServeOpt
         let accept = fork { accept_all(queue) }
         let slow = fork { pool.run() }
         defer { token.cancel(); pool.close(); std.tasks.Task.join_ok(move accept); std.tasks.Task.join_ok(move slow) }
-        provide { http.WorkerLane.FromPool(pool), http.PipeLane.None, WithSockets(queue, info), StopOnSignal(signals) } { http.serve_exchange_on(listener, options)? }
+        provide { http.WorkerLane.FromPool(pool), http.PipeLane.None, WithSockets(queue, info), StopOnSignal(signals, watch) } { http.serve_exchange_on(listener, options)? }
     }
 }
 

@@ -83,6 +83,42 @@ A route that waits for a database gets almost no gain. The theorem, the proof an
 - Blood's TLS and crypto have had no security audit. Put a proxy with TLS in front.
 - Blood is at 0.0.x, so a new version can break your code. The Docker image pins 0.0.25.
 
+## Connection limit
+
+A server holds 50,000 open connections. It closes the next one immediately. To change the limit, give `max_conns`:
+
+```blood
+artery.serve(8000, max_conns: 100_000)?
+```
+
+`artery.serve_all` has the same setting. If you give your own `http.ServeOptions` and no `max_conns`, the limit is Blood's default of 10,000.
+
+The operating system also has a limit: each connection uses one open file. In Docker, this limit can be 1,024 files. Set a higher limit:
+
+```sh
+docker run --ulimit nofile=101000 ...
+```
+
+The server writes a log line for each of these conditions:
+
+| `event` | Condition | New connections |
+|---|---|---|
+| `file_limit_low` | At start, the file limit is less than `max_conns` | No effect yet |
+| `max_conns_reached` | The server is at `max_conns` | The server closes them |
+| `file_limit_reached` | The process cannot open more files | They wait, with no answer |
+
+The server can find `file_limit_low` on Linux only. The last two lines occur again each minute while the condition continues. WebSockets and other files that the app opens also count, so `max_conns_reached` can occur a small number of connections too early.
+
+Measured on one processor core, with 50,000 connections open and one request on each, four times:
+
+| Function | Connections open | Requests answered | Memory for each connection |
+|---|---|---|---|
+| `serve` | 50,000 | 200,000 of 200,000 | 4.3 KB |
+
+This is container memory: the process and the kernel's sockets. Large requests and slow clients use more. `serve_all` uses `io_uring` if the system permits it, and then a connection used 8.5 KB. Docker does not permit it by default. A connection that sends no request for 60 seconds is closed. This is `config.idle_ms` in `http.ServeOptions`. WebSockets have a different limit: `artery.MAX_SOCKETS`, 200 at the same time.
+
+To do this test again, build a server into an empty folder and run `python3 bench/conns.py <folder> --conns 51000 --nofile 200000`.
+
 ## Run it
 
 ```sh
